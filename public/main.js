@@ -51,6 +51,7 @@ $(function() {
   };
   var $playerRoles = $('#playerRoles');
   var $assignButton = $('#assignButton');
+  var $ladyCheckbox = $('#ladyCheckbox');
   var $playerCircleContainer = $('#playerCircleContainer');
   var $questTokensContainer = $('#questTokensContainer');
   var $collapseButton = $('#collapseButton');
@@ -100,6 +101,12 @@ $(function() {
   var isAssassinPhase = false;
   var pendingAssassinGuess = null; // Stores the assassin guess waiting for confirmation
   var goodTeamPlayers = []; // List of good team players (only these can be guessed)
+  
+  // Lady of the Lake state
+  var ladyHolder = null; // Username of the current holder, shown to everyone
+  var isLadyPhase = false; // True while this player has to choose who to use it on
+  var pendingLadyTarget = null; // Stores the chosen player waiting for confirmation
+  var ladyEligiblePlayers = []; // Players this holder can choose
 
   // Personal rename mappings: {originalName: renamedName}
   var personalRenames = {};
@@ -354,6 +361,43 @@ $(function() {
       return;
     }
     
+    // Lady of the Lake confirmation
+    if (isLadyPhase && pendingLadyTarget !== null) {
+      showActionButtons([
+        {
+          text: 'Confirm',
+          color: '#1E88E5',
+          handler: function() {
+            socket.emit('submit lady choice', {
+              target: pendingLadyTarget
+            });
+            pendingLadyTarget = null;
+            isLadyPhase = false;
+            hideActionButtons();
+            updatePlayerCircle();
+          }
+        },
+        {
+          text: 'Cancel',
+          color: '#666',
+          handler: function() {
+            pendingLadyTarget = null;
+            updatePlayerCircle();
+            updateActionButtons(); // Show message again
+          }
+        }
+      ]);
+      return;
+    }
+    
+    // Lady of the Lake - waiting for player selection
+    if (isLadyPhase) {
+      var $ladyMessage = $('<div class="actionButtonMessage">Click on a player to use the Lady of the Lake</div>');
+      $actionButtons.stop(true, true).empty().append($ladyMessage);
+      $actionButtons.fadeIn(200);
+      return;
+    }
+    
     // Team selection confirmation
     if (isSelectingTeam && username === connectedUsers[0]) {
       if (selectedTeam.length === requiredTeamSize) {
@@ -539,7 +583,38 @@ $(function() {
         $playerItem.css('border', '3px solid #f44336');
       }
       
+      // Let the Lady of the Lake holder choose an eligible player
+      if (isLadyPhase) {
+        if (ladyEligiblePlayers.indexOf(user) === -1) {
+          $playerItem.css({ opacity: '0.5', cursor: 'not-allowed' });
+        } else if (pendingLadyTarget === user) {
+          $playerItem.addClass('selected');
+        } else if (pendingLadyTarget === null) {
+          $playerItem.addClass('clickable').css('cursor', 'pointer');
+          $playerItem.on('click', function() {
+            pendingLadyTarget = user;
+            log('Use the Lady of the Lake on ' + user + '? Confirm?', {
+              prepend: false,
+              color: '#1E88E5'
+            });
+            updatePlayerCircle();
+            updateActionButtons();
+          });
+        }
+      }
+      
       $circle.append($playerItem);
+      
+      // Mark the Lady of the Lake holder
+      if (user === ladyHolder) {
+        $playerItem.attr('title', 'Holds the Lady of the Lake');
+        var $lady = $('<div class="ladyMarker">⚜</div>')
+          .css({
+            left: (x + 42) + 'px', // Top right corner of the player item
+            top: (y - 2) + 'px'
+          });
+        $circle.append($lady);
+      }
       
       // Add crown symbol over the first player (leader)
       if (index === 0) {
@@ -1164,6 +1239,13 @@ $(function() {
     $playerRoles.append($addRoleSetContainer);
   }
 
+  // Handle Lady of the Lake checkbox - sync with server
+  $ladyCheckbox.on('change', function() {
+    socket.emit('lady option changed', {
+      enabled: $(this).prop('checked')
+    });
+  });
+
   // Handle assign button click
   $assignButton.on('click', () => {
     // Filter out empty role sets
@@ -1285,9 +1367,12 @@ $(function() {
         message += ' to propose team';
       } else if (data.context === 'assassin guess') {
         message += ' to guess Merlin';
+      } else if (data.context === 'lady of the lake') {
+        message += ' to use the Lady of the Lake';
       }
       
-      var $waitingMessage = $('<li class="log waiting-status-message">' + message + '</li>')
+      var $waitingMessage = $('<li class="log waiting-status-message"></li>')
+        .text(message)
         .css('color', '#FFA500'); // Orange color for waiting messages
       
       addMessageElement($waitingMessage, {
@@ -2166,6 +2251,59 @@ $(function() {
     updateActionButtons(); // Show message again
   });
 
+  // Handle the public Lady of the Lake state (option, holder, whether a choice is pending)
+  socket.on('lady state', (data) => {
+    $ladyCheckbox.prop('checked', data.option);
+    ladyHolder = data.holder;
+    
+    // Leave the choosing state when the choice is over or no longer ours
+    if (isLadyPhase && (!data.choosing || ladyHolder !== username)) {
+      isLadyPhase = false;
+      pendingLadyTarget = null;
+      updateActionButtons();
+    }
+    updatePlayerCircle();
+  });
+
+  // Handle request for the holder to choose a player
+  socket.on('request lady choice', (data) => {
+    isLadyPhase = true;
+    ladyEligiblePlayers = data.eligiblePlayers || [];
+    // Keep a selection made before a repeated request, if it is still allowed
+    if (ladyEligiblePlayers.indexOf(pendingLadyTarget) === -1) {
+      pendingLadyTarget = null;
+    }
+    
+    log('You hold the Lady of the Lake. Click on a player name in the circle above to learn whether they are good or evil.', {
+      prepend: false,
+      color: '#1E88E5'
+    });
+    updatePlayerCircle();
+    updateActionButtons();
+  });
+
+  // Handle the private result, sent only to the player who used the Lady of the Lake
+  socket.on('lady result', (data) => {
+    log('The Lady of the Lake tells you: ' + data.target + ' is ' + data.loyalty.toUpperCase() + '.', {
+      prepend: false,
+      color: data.loyalty === 'good' ? '#4CAF50' : '#f44336'
+    });
+  });
+
+  socket.on('lady choice error', (data) => {
+    log(data.message, {
+      prepend: false,
+      color: '#f44336'
+    });
+  });
+
+  socket.on('lady announcement', (data) => {
+    log(data.message, {
+      prepend: false,
+      color: '#1E88E5'
+    });
+  });
+
   // Handle waiting status updates
   socket.on('waiting status', (data) => {
     updateWaitingStatus(data);
@@ -2183,6 +2321,10 @@ $(function() {
     isAssassinPhase = false;
     pendingAssassinGuess = null;
     goodTeamPlayers = [];
+    ladyHolder = null;
+    isLadyPhase = false;
+    pendingLadyTarget = null;
+    ladyEligiblePlayers = [];
     hideActionButtons();
     
     // Clear quest results and reset flag
