@@ -1210,11 +1210,23 @@ $(function() {
     // Apply personal renames to the message string
     var processedMessage = applyRenamesToString(message);
     var $el = $('<li>').addClass('log').text(processedMessage);
+    // Append text in bold if specified in options
+    if (options && options.boldText) {
+      $el.append($('<strong>').text(applyRenamesToString(options.boldText)));
+    }
+    if (options && options.className) {
+      $el.addClass(options.className);
+    }
     // Apply color if specified in options
     if (options && options.color) {
       $el.css('color', options.color);
     }
     addMessageElement($el, options);
+  }
+
+  // Remove the highlight from the most recent team proposal (it stays bold)
+  const clearProposalHighlight = () => {
+    $('.messages .current-proposal').removeClass('current-proposal');
   }
 
   // Update waiting status message
@@ -1714,6 +1726,8 @@ $(function() {
   socket.on('role assigned', (data) => {
     // Remove previous role assignment messages for this player
     $('.messages .role-assignment-message').remove();
+    // The last proposal belongs to the previous game
+    clearProposalHighlight();
     
     // Clear quest results when roles are assigned (new game starting)
     // Only clear once per role assignment round
@@ -1813,8 +1827,12 @@ $(function() {
   // Handle team selected confirmation
   socket.on('team selected', (data) => {
     if (data.leader && data.team) {
-      log(data.leader + ' selected team: ' + data.team.join(', '), {
-        prepend: false
+      // Only the most recent proposal is highlighted
+      clearProposalHighlight();
+      log(data.leader + ' selected team: ', {
+        prepend: false,
+        boldText: data.team.join(', '),
+        className: 'current-proposal'
       });
       
       // Reset team selection state if we were selecting
@@ -1854,8 +1872,9 @@ $(function() {
       log('Mission ' + currentQuestIndex + ' Vote ' + currentVoteTrack, {
         prepend: false
       });
-      log('Vote on team: ' + data.team.join(', '), {
-        prepend: false
+      log('Vote on team: ', {
+        prepend: false,
+        boldText: data.team.join(', ')
       });
       // Update UI to reflect new vote track
       initializeVoteTrack();
