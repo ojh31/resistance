@@ -20,4 +20,5 @@ on website load.
 - A notification is sent to all users when a user joins or leaves
 the chatroom.
 - Dropdown lists are used to select the set of playable roles. On button press, these roles are randomly and privately distributed to the players.
+- Roles on the same team can be chained with the "+" next to a dropdown, so that one player holds several roles, e.g. Morgana & Brute.
 - Private role-dependent information is revealed to each player.

@@ -17,8 +17,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 var numUsers = 0;
 var players = []; // Array to track connected players: {socketId, username}
-var roleSets = [{}]; // Array to track role sets: [{username: role}, ...]
-var roleAssignments = {}; // Object to track actual role assignments: {username: role}
+var roleSets = [{}]; // Array to track role sets: [{username: [role, ...]}, ...]
+var roleAssignments = {}; // Object to track actual role assignments: {username: [role, ...]}
 
 // Voting state
 var currentVote = null; // {team: [...], leader: '...', votes: {username: 'y'|'n'}, questIndex: number}
@@ -31,6 +31,9 @@ var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: 
 
 // Constants
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
+var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute'];
+var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
+var UNCHAINABLE_ROLES = ['Servant', 'Minion']; // These mean "no special ability"
 
 // Function to shuffle array (Fisher-Yates shuffle)
 function shuffleArray(array) {
@@ -42,11 +45,53 @@ function shuffleArray(array) {
   return shuffled;
 }
 
+// Function to check if two roles can be held by the same player (keep in sync with public/main.js)
+function canChainRoles(roleA, roleB) {
+  if (roleA === roleB) return false;
+  if (UNCHAINABLE_ROLES.includes(roleA) || UNCHAINABLE_ROLES.includes(roleB)) return false;
+  if (EVIL_ROLES.includes(roleA) !== EVIL_ROLES.includes(roleB)) return false;
+  // Tristan and Isolde each exist to know the other
+  return !(['Tristan', 'Isolde'].includes(roleA) && ['Tristan', 'Isolde'].includes(roleB));
+}
+
+// Function to turn a slot sent by a client (a role or an array of roles) into an array of roles.
+// Returns null if it is not a valid combination.
+function parseRoleSlot(slot) {
+  const roles = [].concat(slot);
+  const isValid = roles.length > 0 && roles.every(function(role, index) {
+    return (EVIL_ROLES.includes(role) || GOOD_ROLES.includes(role)) &&
+      roles.slice(0, index).every(function(other) { return canChainRoles(role, other); });
+  });
+  return isValid ? roles : null;
+}
+
+// Functions to query the roles assigned to a player
+function hasRole(username, role) {
+  return (roleAssignments[username] || []).includes(role);
+}
+
+function isEvilPlayer(username) {
+  return (roleAssignments[username] || []).some(function(role) { return EVIL_ROLES.includes(role); });
+}
+
+function isGoodPlayer(username) {
+  return (roleAssignments[username] || []).some(function(role) { return GOOD_ROLES.includes(role); });
+}
+
+function getPlayersWithRole(role) {
+  return Object.keys(roleAssignments).filter(function(username) { return hasRole(username, role); });
+}
+
+// Function to get the display text for a player's roles, e.g. "Morgana & Brute"
+function getRoleText(username) {
+  return roleAssignments[username].join(' & ');
+}
+
 // Function to check if there's only one Servant in role assignments
 function hasSingleServant(roleAssignments) {
   let servantCount = 0;
   Object.keys(roleAssignments).forEach(function(username) {
-    if (roleAssignments[username] === 'Servant') {
+    if (roleAssignments[username].includes('Servant')) {
       servantCount++;
     }
   });
@@ -61,167 +106,65 @@ function replaceServantWithNorman(text, roleAssignments) {
   return text;
 }
 
-// Function to get reveal information for a role
-function getRevealInfo(role, roleAssignments, playerUsername) {
-  const evilRoles = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute'];
-  const goodRoles = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
-  
-  // Build lookup maps
-  const roleToPlayers = {};
-  const playerToRole = roleAssignments;
-  
-  Object.keys(playerToRole).forEach(function(username) {
-    const roleName = playerToRole[username];
-    if (!roleToPlayers[roleName]) {
-      roleToPlayers[roleName] = [];
-    }
-    roleToPlayers[roleName].push(username);
+// Function to get reveal information for a player, combining what each of their roles knows
+function getRevealInfo(playerUsername) {
+  const otherPlayers = Object.keys(roleAssignments).filter(function(username) {
+    return username !== playerUsername;
   });
+  const reveals = [];
+  const addReveal = function(label, usernames) {
+    if (usernames.length > 0) {
+      reveals.push(label + ' - ' + usernames.join(', '));
+    }
+  };
   
-  let revealText = '';
-  
-  switch(role) {
-    case 'Servant':
-      revealText = REVEAL_TEXT_NOTHING;
-      break;
-      
-    case 'Oberon':
-      // Oberon doesn't know other minions and they don't know him (reflexive)
-      revealText = REVEAL_TEXT_NOTHING;
-      break;
-      
-    case 'Minion':
-    case 'Morgana':
-    case 'Assassin':
-    case 'Brute':
-    case 'Mordred':
-      // Knows other minions of Mordred (evil players except self and Oberon)
-      // Note: Oberon is excluded from their view
-      const minions = [];
-      Object.keys(playerToRole).forEach(function(username) {
-        if (username === playerUsername) return; // Don't include self
-        const playerRole = playerToRole[username];
-        if (evilRoles.indexOf(playerRole) !== -1 && playerRole !== 'Oberon') {
-          minions.push(username);
-        }
-      });
-      if (minions.length === 0) {
-        revealText = REVEAL_TEXT_NOTHING;
-      } else {
-        revealText = 'Minions of Mordred - ' + minions.join(', ');
-      }
-      break;
-      
-    case 'Merlin':
+  if (hasRole(playerUsername, 'Merlin Pure')) {
+    // Knows exact roles of every other player, which covers anything a chained role would know
+    if (otherPlayers.length > 0) {
+      reveals.push(otherPlayers.map(function(username) {
+        return username + ' is ' + getRoleText(username);
+      }).join(', '));
+    }
+  } else {
+    if (isEvilPlayer(playerUsername) && !hasRole(playerUsername, 'Oberon')) {
+      // Knows other minions of Mordred. Oberon doesn't know them and they don't know him (reflexive)
+      addReveal('Minions of Mordred', otherPlayers.filter(function(username) {
+        return isEvilPlayer(username) && !hasRole(username, 'Oberon');
+      }));
+    }
+    
+    if (hasRole(playerUsername, 'Merlin')) {
       // Knows minions of Mordred (evil players except Mordred)
-      const merlinSees = [];
-      Object.keys(playerToRole).forEach(function(username) {
-        const playerRole = playerToRole[username];
-        if (evilRoles.indexOf(playerRole) !== -1 && playerRole !== 'Mordred') {
-          merlinSees.push(username);
-        }
-      });
-      if (merlinSees.length === 0) {
-        revealText = REVEAL_TEXT_NOTHING;
-      } else {
-        revealText = 'Minions of Mordred - ' + merlinSees.join(', ');
-      }
-      break;
-      
-    case 'Percival':
+      addReveal('Minions of Mordred', otherPlayers.filter(function(username) {
+        return isEvilPlayer(username) && !hasRole(username, 'Mordred');
+      }));
+    }
+    
+    if (hasRole(playerUsername, 'Percival')) {
       // Knows Merlin and Morgana, but not which is which
       // If Merlin Pure, Percival, and Morgana are all present, Percival sees Merlin Pure and Morgana
-      const percivalSees = [];
-      const hasMerlinPure = roleToPlayers['Merlin Pure'] && roleToPlayers['Merlin Pure'].length > 0;
-      const hasMorgana = roleToPlayers['Morgana'] && roleToPlayers['Morgana'].length > 0;
-      
-      // If Merlin Pure and Morgana are both present (and Percival exists, which we know since we're in this case),
-      // Percival sees Merlin Pure and Morgana
-      if (hasMerlinPure && hasMorgana) {
-        if (roleToPlayers['Merlin Pure']) {
-          roleToPlayers['Merlin Pure'].forEach(function(name) {
-            percivalSees.push(name);
-          });
-        }
-        if (roleToPlayers['Morgana']) {
-          roleToPlayers['Morgana'].forEach(function(name) {
-            percivalSees.push(name);
-          });
-        }
-        if (percivalSees.length === 0) {
-          revealText = REVEAL_TEXT_NOTHING;
-        } else {
-          // Sort alphabetically to prevent revealing which is which
-          percivalSees.sort();
-          revealText = 'Merlin Pure or Morgana - ' + percivalSees.join(', ');
-        }
-      } else {
-        // Default behavior: sees Merlin and Morgana
-        if (roleToPlayers['Merlin']) {
-          roleToPlayers['Merlin'].forEach(function(name) {
-            percivalSees.push(name);
-          });
-        }
-        if (roleToPlayers['Morgana']) {
-          roleToPlayers['Morgana'].forEach(function(name) {
-            percivalSees.push(name);
-          });
-        }
-        if (percivalSees.length === 0) {
-          revealText = REVEAL_TEXT_NOTHING;
-        } else {
-          // Sort alphabetically to prevent revealing which is which
-          percivalSees.sort();
-          revealText = 'Merlin or Morgana - ' + percivalSees.join(', ');
-        }
-      }
-      break;
-      
-    case 'Merlin Pure':
-      // Knows exact roles of every player (except own role, which is already shown in role message)
-      const allRoles = [];
-      Object.keys(playerToRole).forEach(function(username) {
-        if (username === playerUsername) return; // Don't include own role
-        // Apply transformation to replace "Servant" with "Norman" if there's only one Servant
-        const roleName = replaceServantWithNorman(playerToRole[username], roleAssignments);
-        allRoles.push(username + ' is ' + roleName);
-      });
-      if (allRoles.length === 0) {
-        revealText = REVEAL_TEXT_NOTHING;
-      } else {
-        revealText = allRoles.join(', ');
-      }
-      break;
-      
-    case 'Tristan':
-      // Knows Isolde
-      if (roleToPlayers['Isolde'] && roleToPlayers['Isolde'].length > 0) {
-        revealText = 'Isolde - ' + roleToPlayers['Isolde'].join(', ');
-      } else {
-        revealText = REVEAL_TEXT_NOTHING;
-      }
-      break;
-      
-    case 'Isolde':
-      // Knows Tristan
-      if (roleToPlayers['Tristan'] && roleToPlayers['Tristan'].length > 0) {
-        revealText = 'Tristan - ' + roleToPlayers['Tristan'].join(', ');
-      } else {
-        revealText = REVEAL_TEXT_NOTHING;
-      }
-      break;
-      
-    default:
-      revealText = REVEAL_TEXT_NOTHING;
+      const seesMerlinPure = getPlayersWithRole('Merlin Pure').length > 0 && getPlayersWithRole('Morgana').length > 0;
+      const merlinRole = seesMerlinPure ? 'Merlin Pure' : 'Merlin';
+      // Sort alphabetically to prevent revealing which is which
+      addReveal(merlinRole + ' or Morgana', otherPlayers.filter(function(username) {
+        return hasRole(username, merlinRole) || hasRole(username, 'Morgana');
+      }).sort());
+    }
+    
+    if (hasRole(playerUsername, 'Tristan')) {
+      addReveal('Isolde', getPlayersWithRole('Isolde'));
+    }
+    
+    if (hasRole(playerUsername, 'Isolde')) {
+      addReveal('Tristan', getPlayersWithRole('Tristan'));
+    }
   }
   
   // Replace "Servant" with "Norman" in reveal text if there's only one Servant
-  revealText = replaceServantWithNorman(revealText, roleAssignments);
-  
-  return revealText;
+  return replaceServantWithNorman(reveals.join('; ') || REVEAL_TEXT_NOTHING, roleAssignments);
 }
 
-// Function to assign roles randomly from selected roles
+// Function to assign roles randomly from selected roles (one array of roles per slot)
 function assignRoles(selectedRoles, targetPlayers) {
   // Clear previous assignments
   roleAssignments = {};
@@ -235,24 +178,22 @@ function assignRoles(selectedRoles, targetPlayers) {
   const shuffledRoles = shuffleArray([...selectedRoles]);
   const shuffledPlayers = shuffleArray([...validPlayers]);
   
-  // Assign roles to players (one role per player, up to the number of roles)
+  // Assign roles to players (one slot per player, up to the number of slots)
   shuffledPlayers.forEach(function(player, index) {
     if (index < shuffledRoles.length) {
-      const assignedRole = shuffledRoles[index];
-      roleAssignments[player.username] = assignedRole;
+      roleAssignments[player.username] = shuffledRoles[index];
     }
   });
   
   // Now emit role assignments with reveal information
   Object.keys(roleAssignments).forEach(function(username) {
-    const assignedRole = roleAssignments[username];
     const player = players.find(function(p) { return p.username === username; });
     if (player) {
       const playerSocket = io.sockets.connected[player.socketId];
       if (playerSocket) {
-        const revealInfo = getRevealInfo(assignedRole, roleAssignments, username);
+        const revealInfo = getRevealInfo(username);
         // Replace "Servant" with "Norman" in role name if there's only one Servant
-        const displayRole = replaceServantWithNorman(assignedRole, roleAssignments);
+        const displayRole = replaceServantWithNorman(getRoleText(username), roleAssignments);
         playerSocket.emit('role assigned', {
           role: displayRole,
           reveal: revealInfo
@@ -473,7 +414,18 @@ io.on('connection', (socket) => {
     });
   });
 
+  // Tell the client that a role combination was rejected, and put its dropdowns back in sync
+  const rejectRoleCombination = () => {
+    socket.emit('role assignment error', {
+      message: 'Those roles cannot be combined.'
+    });
+    socket.emit('role sets updated', {
+      roleSets: roleSets
+    });
+  };
+
   // Handle role selection change in a specific role set
+  // data.position is the index of the changed role within the slot; an empty role removes it
   socket.on('role selection changed', (data) => {
     if (data.roleSetIndex !== undefined && data.username && data.role !== undefined) {
       var roleSetIndex = parseInt(data.roleSetIndex);
@@ -482,10 +434,21 @@ io.on('connection', (socket) => {
         roleSets.push({});
       }
       
+      var roles = (roleSets[roleSetIndex][data.username] || []).slice();
+      var position = Math.min(Math.max(parseInt(data.position) || 0, 0), roles.length);
       if (data.role === '') {
-        delete roleSets[roleSetIndex][data.username];
+        roles.splice(position, 1);
       } else {
-        roleSets[roleSetIndex][data.username] = data.role;
+        roles[position] = data.role;
+      }
+      
+      if (roles.length === 0) {
+        delete roleSets[roleSetIndex][data.username];
+      } else if (parseRoleSlot(roles)) {
+        roleSets[roleSetIndex][data.username] = roles;
+      } else {
+        rejectRoleCombination();
+        return;
       }
       
       // Broadcast updated role sets to all clients
@@ -500,7 +463,13 @@ io.on('connection', (socket) => {
     var newRoleSet = {};
     // If prefill data is provided, use it
     if (data && data.prefill && typeof data.prefill === 'object') {
-      newRoleSet = data.prefill;
+      Object.keys(data.prefill).forEach(function(username) {
+        newRoleSet[username] = parseRoleSlot(data.prefill[username]);
+      });
+      if (Object.values(newRoleSet).includes(null)) {
+        rejectRoleCombination();
+        return;
+      }
     }
     roleSets.push(newRoleSet);
     // Broadcast updated role sets to all clients
@@ -534,6 +503,11 @@ io.on('connection', (socket) => {
     if (data.selectedRoles && Array.isArray(data.selectedRoles) && 
         data.players && Array.isArray(data.players)) {
       
+      const selectedRoles = data.selectedRoles.map(parseRoleSlot);
+      if (selectedRoles.includes(null)) {
+        rejectRoleCombination();
+        return;
+      }
       
       // Reset game state for new game
       currentQuestIndex = 1;
@@ -547,7 +521,7 @@ io.on('connection', (socket) => {
         waitingOn: null
       });
       
-      assignRoles(data.selectedRoles, data.players);
+      assignRoles(selectedRoles, data.players);
       
       // Send updated state to all clients
       io.emit('user list', {
@@ -794,18 +768,10 @@ io.on('connection', (socket) => {
         // Check if good team has won 3 quests - trigger assassin phase
         if (successfulQuests >= 3) {
           // Check if there's a Merlin, Merlin Pure, or Tristan/Isolde pair
-          var hasMerlin = false;
-          var hasMerlinPure = false;
-          var hasTristan = false;
-          var hasIsolde = false;
-          
-          Object.keys(roleAssignments).forEach(function(username) {
-            var role = roleAssignments[username];
-            if (role === 'Merlin') hasMerlin = true;
-            if (role === 'Merlin Pure') hasMerlinPure = true;
-            if (role === 'Tristan') hasTristan = true;
-            if (role === 'Isolde') hasIsolde = true;
-          });
+          var hasMerlin = getPlayersWithRole('Merlin').length > 0;
+          var hasMerlinPure = getPlayersWithRole('Merlin Pure').length > 0;
+          var hasTristan = getPlayersWithRole('Tristan').length > 0;
+          var hasIsolde = getPlayersWithRole('Isolde').length > 0;
           
           var shouldTriggerAssassin = hasMerlin || hasMerlinPure || (hasTristan && hasIsolde);
           
@@ -813,13 +779,8 @@ io.on('connection', (socket) => {
             assassinPhase = true;
             
             // Randomly select an evil team member to be the assassin
-            const evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute'];
-            var evilPlayers = [];
-            players.forEach(function(player) {
-              var role = roleAssignments[player.username];
-              if (evilRoles.indexOf(role) !== -1) {
-                evilPlayers.push(player);
-              }
+            var evilPlayers = players.filter(function(player) {
+              return isEvilPlayer(player.username);
             });
             
             if (evilPlayers.length > 0) {
@@ -831,23 +792,15 @@ io.on('connection', (socket) => {
               var targetDescription = '';
               
               if (hasMerlin) {
-                Object.keys(roleAssignments).forEach(function(username) {
-                  if (roleAssignments[username] === 'Merlin') {
-                    assassinTargets.push(username);
-                  }
-                });
+                assassinTargets = getPlayersWithRole('Merlin');
                 targetDescription = 'Merlin';
               } else if (hasMerlinPure) {
-                Object.keys(roleAssignments).forEach(function(username) {
-                  if (roleAssignments[username] === 'Merlin Pure') {
-                    assassinTargets.push(username);
-                  }
-                });
+                assassinTargets = getPlayersWithRole('Merlin Pure');
                 targetDescription = 'Merlin Pure';
               } else if (hasTristan && hasIsolde) {
                 // Need to kill BOTH Tristan and Isolde
                 Object.keys(roleAssignments).forEach(function(username) {
-                  if (roleAssignments[username] === 'Tristan' || roleAssignments[username] === 'Isolde') {
+                  if (hasRole(username, 'Tristan') || hasRole(username, 'Isolde')) {
                     assassinTargets.push(username);
                   }
                 });
@@ -876,21 +829,13 @@ io.on('connection', (socket) => {
                 const minions = [];
                 Object.keys(roleAssignments).forEach(function(username) {
                   if (username === assassinPlayer.username) return; // Don't include self
-                  const playerRole = roleAssignments[username];
-                  if (evilRoles.indexOf(playerRole) !== -1 && playerRole !== 'Oberon') {
+                  if (isEvilPlayer(username) && !hasRole(username, 'Oberon')) {
                     minions.push(username);
                   }
                 });
                 
                 // Get good team players (only these can be guessed)
-                const goodRoles = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
-                const goodTeamPlayers = [];
-                Object.keys(roleAssignments).forEach(function(username) {
-                  const playerRole = roleAssignments[username];
-                  if (goodRoles.indexOf(playerRole) !== -1) {
-                    goodTeamPlayers.push(username);
-                  }
-                });
+                const goodTeamPlayers = Object.keys(roleAssignments).filter(isGoodPlayer);
                 
                 setTimeout(function() {
                   assassinSocket.emit('request assassin guess', {
@@ -985,8 +930,7 @@ io.on('connection', (socket) => {
       var guessedPlayer = data.guess;
       
       // Validate that the guessed player is on the good team
-      const goodRoles = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
-      if (!roleAssignments[guessedPlayer] || goodRoles.indexOf(roleAssignments[guessedPlayer]) === -1) {
+      if (!isGoodPlayer(guessedPlayer)) {
         // Invalid guess - must be a good team member
         socket.emit('assassin guess error', {
           message: 'You can only guess players on the good team. Please select a good team member.'
@@ -995,7 +939,6 @@ io.on('connection', (socket) => {
       }
       
       // Check if the guess is correct based on win conditions
-      var guessedRole = roleAssignments[guessedPlayer];
       var isCorrectTarget = globalAssassinInfo.targets.indexOf(guessedPlayer) !== -1;
       
       if (globalAssassinInfo.needsBoth) {
@@ -1055,7 +998,7 @@ io.on('connection', (socket) => {
           });
           
           var actualTargets = assassinInfo.targets.map(function(target) {
-            return target + ' (' + roleAssignments[target] + ')';
+            return target + ' (' + getRoleText(target) + ')';
           }).join(' and ');
           io.emit('game over', {
             winner: 'good',
@@ -1096,7 +1039,7 @@ io.on('connection', (socket) => {
           });
           
           var actualTargets = assassinInfo.targets.map(function(target) {
-            return target + ' (' + roleAssignments[target] + ')';
+            return target + ' (' + getRoleText(target) + ')';
           }).join(', ');
           io.emit('game over', {
             winner: 'good',
