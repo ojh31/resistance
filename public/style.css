@@ -588,6 +588,12 @@ ul {
   font-weight: bold;
 }
 
+/* Negative side margins cancel the .messages padding */
+.logSeparator {
+  border-top: 1px solid gray;
+  margin: 12px -20px;
+}
+
 /* Messages */
 
 .chatArea {
