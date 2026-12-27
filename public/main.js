@@ -2021,10 +2021,9 @@ $(function() {
       // Update player circle to reflect new vote track
       updatePlayerCircle();
       
-      // If good team has won 3 quests, assassin phase will be triggered by server
-      // Don't proceed to next quest in that case
-      if (data.successfulQuests !== undefined && data.successfulQuests >= 3) {
-        // Assassin phase will be triggered, don't proceed to next quest
+      // After 3 good wins the server triggers the assassin phase, and after 3 fails evil wins
+      // Don't proceed to next quest in either case
+      if (data.successfulQuests >= 3 || data.failedQuests >= 3) {
         return;
       }
       

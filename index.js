@@ -267,6 +267,19 @@ function getUserList() {
   return players.map(function(p) { return p.username; });
 }
 
+// Function to count finished quests with the given result ('success' or 'fail')
+function countQuests(result) {
+  return Object.keys(questResults).filter(function(questIndex) {
+    return questResults[questIndex] === result;
+  }).length;
+}
+
+// Function to check whether the current game has ended (roles must be assigned again to play on)
+function isGameOver() {
+  return currentVoteTrack > 5 || countQuests('fail') >= 3 ||
+    (countQuests('success') >= 3 && !assassinPhase);
+}
+
 // Function to get quest size based on quest index and number of players
 function getQuestSize(questIndex, numPlayers) {
   var questSize = {
@@ -288,7 +301,7 @@ function emitWaitingStatus() {
   });
   
   // Check for team selection (leader needs to propose team)
-  if (players.length > 0 && !currentVote && !currentQuestVote && !assassinPhase) {
+  if (players.length > 0 && !currentVote && !currentQuestVote && !assassinPhase && !isGameOver()) {
     var leader = players[0];
     // Only emit if we're in a game (roles assigned)
     if (Object.keys(roleAssignments).length > 0) {
@@ -769,13 +782,8 @@ io.on('connection', (socket) => {
         // Store quest result
         questResults[currentQuestVote.questIndex] = questSucceeded ? 'success' : 'fail';
         
-        // Count successful quests
-        var successfulQuests = 0;
-        Object.keys(questResults).forEach(function(questIndex) {
-          if (questResults[questIndex] === 'success') {
-            successfulQuests++;
-          }
-        });
+        var successfulQuests = countQuests('success');
+        var failedQuests = countQuests('fail');
         
         // Reset vote track to 1 when quest completes
         currentVoteTrack = 1;
@@ -788,6 +796,7 @@ io.on('connection', (socket) => {
           failCount: failCount,
           questSucceeded: questSucceeded,
           successfulQuests: successfulQuests,
+          failedQuests: failedQuests,
           voteTrack: currentVoteTrack
         });
         
@@ -923,6 +932,11 @@ io.on('connection', (socket) => {
               reason: 'Good team won 3 quests'
             });
           }
+        } else if (failedQuests >= 3) {
+          io.emit('game over', {
+            winner: 'evil',
+            reason: '3 quests failed'
+          });
         } else {
           // Increment quest index for next quest
           currentQuestIndex++;
@@ -941,6 +955,10 @@ io.on('connection', (socket) => {
   socket.on('start team selection', (data) => {
     // Don't allow team selection during assassin phase
     if (assassinPhase) {
+      return;
+    }
+    // Clients request this on a timer, so it can arrive after the game has ended
+    if (isGameOver()) {
       return;
     }
     
