@@ -1230,12 +1230,11 @@ $(function() {
         $roleSetHeader.append($deleteButton);
       }
       
-      // Create a dropdown for each connected player in this role set
-      connectedUsers.forEach(function(user) {
-        var displayName = applyPersonalRename(user);
-        var $playerItem = $('<div class="playerRoleItem"></div>')
-          .append($('<span class="playerName"></span>').text(displayName).attr('title', displayName));
-        $playerItem[0].style.setProperty('--seat-color', getUsernameColor(user));
+      // Create one role slot per connected player. Slots are stored under a username, but the
+      // roles are shuffled when they are dealt, so don't show whose name a slot is under.
+      connectedUsers.forEach(function(user, slotIndex) {
+        var slotName = 'role ' + (slotIndex + 1);
+        var $playerItem = $('<div class="playerRoleItem"></div>');
         
         // One dropdown per role in the slot, plus an empty one if another role can be added
         var roles = roleSet[user] || [];
@@ -1248,7 +1247,7 @@ $(function() {
             .attr('data-username', user)
             .attr('data-role-set-index', roleSetIndex)
             .attr('data-position', position)
-            .attr('aria-label', (isAddControl ? 'Add another role for ' : 'Role for ') + displayName);
+            .attr('aria-label', (isAddControl ? 'Combine another role with ' + slotName : 'Role ' + (slotIndex + 1)));
         
           // Add empty option
           $('<option></option>').attr('value', '').text(isAddControl ? '+' : 'No role').appendTo($roleSelect);
@@ -1320,7 +1319,7 @@ $(function() {
           if (position > 0 && !isAddControl) {
             $('<button type="button" class="removeChainedRole">×</button>')
               .attr('title', 'Remove ' + currentRole)
-              .attr('aria-label', 'Remove ' + currentRole + ' from ' + displayName)
+              .attr('aria-label', 'Remove ' + currentRole + ' from ' + slotName)
               .on('click', function() {
                 socket.emit('role selection changed', {
                   roleSetIndex: roleSetIndex,
@@ -1491,13 +1490,13 @@ $(function() {
     // Every player needs a role in each role set that is in use
     var missing = [];
     roleSets.forEach(function(roleSet, index) {
-      var players = connectedUsers.filter(function(user) { return !roleSet[user]; }).join(', ');
-      if (players && validRoleSets.includes(roleSet)) {
-        missing.push(roleSets.length > 1 ? 'role set ' + (index + 1) + ' (' + players + ')' : players);
+      var emptyCount = connectedUsers.filter(function(user) { return !roleSet[user]; }).length;
+      if (emptyCount > 0 && validRoleSets.includes(roleSet)) {
+        missing.push(emptyCount + (roleSets.length > 1 ? ' in role set ' + (index + 1) : ''));
       }
     });
     if (missing.length > 0) {
-      showRoleAssignmentError('Every player needs a role. Still missing: ' + missing.join('; '));
+      showRoleAssignmentError('Every player needs a role. Roles still to choose: ' + missing.join(', '));
       return;
     }
     

@@ -423,28 +423,6 @@ ul {
   min-width: 0;
 }
 
-.playerRoleItem .playerName {
-  align-items: center;
-  display: flex;
-  flex: 1 0 100%;
-  font-size: 14px;
-  font-weight: 600;
-  gap: 7px;
-  line-height: 1.3;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-/* The player's shield colour, as at the table */
-.playerRoleItem .playerName::before {
-  background-color: var(--seat-color);
-  border-radius: 2px 2px 7px 7px;
-  content: "";
-  flex: none;
-  height: 14px;
-  width: 12px;
-}
-
 .slotRole {
   display: flex;
   flex: 1 1 calc(100% - 45px);
@@ -1652,28 +1630,24 @@ ul {
     width: 100%;
   }
 
-  /* One row for each player: name, roles, and the button that adds a role */
+  /* One row for each slot: its roles, and the button that adds a role */
   .roleSetRow {
-    gap: 8px;
+    gap: 16px;
     grid-template-columns: minmax(0, 1fr);
   }
 
   .playerRoleItem {
     display: grid;
-    gap: 6px;
-    grid-template-columns: minmax(0, 0.7fr) minmax(0, 1fr) 40px;
-  }
-
-  .playerRoleItem .playerName {
-    min-height: 40px;
+    gap: 4px;
+    grid-template-columns: minmax(0, 1fr) 40px;
   }
 
   .slotRole {
-    grid-column: 2;
+    grid-column: 1;
   }
 
   .slotRole.isAdd {
-    grid-column: 3;
+    grid-column: 2;
   }
 
   .roleAssignmentFooter {
