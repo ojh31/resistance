@@ -74,6 +74,7 @@ $(function() {
   var selectedTeam = [];
   var requiredTeamSize = 0;
   var currentQuestIndex = 1;
+  var firstTeamTimer = null; // Asks for the first team shortly after roles are assigned
   
   // Voting state
   var isVoting = false;
@@ -1117,8 +1118,6 @@ $(function() {
     $playerRoles.append($addRoleSetContainer);
   }
 
-  var firstTeamTimer; // Asks for the first team shortly after roles are assigned
-  
   // Handle assign button click
   $assignButton.on('click', () => {
     // Filter out empty role sets
