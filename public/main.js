@@ -30,9 +30,9 @@ $(function() {
   var availableRoles = [
     'Servant', 'Minion','Merlin', 'Percival', 'Morgana',
     'Mordred', 'Oberon', 'Merlin Pure', 'Tristan', 'Isolde',
-    'Brute',
+    'Brute', 'Assassin',
   ];
-  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute'];
+  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin'];
   var unchainableRoles = ['Servant', 'Minion']; // These mean "no special ability"
   
   // Role descriptions for tooltips
@@ -47,7 +47,8 @@ $(function() {
     'Merlin Pure': 'Good team. Sees the exact role of every player.',
     'Tristan': 'Good team. Knows who Isolde is.',
     'Isolde': 'Good team. Knows who Tristan is.',
-    'Brute': 'Evil team. Cannot fail quests 4 and 5.'
+    'Brute': 'Evil team. Cannot fail quests 4 and 5.',
+    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.'
   };
   var $playerRoles = $('#playerRoles');
   var $assignButton = $('#assignButton');
@@ -61,13 +62,13 @@ $(function() {
   // Role sets state - array of role set objects, each is {username: [role, ...]}
   var roleSets = [{}]; // Start with one empty role set
   
-  // Suggested role sets for 5 players (array of role arrays)
+  // Suggested role sets for 5 players (one entry per player, an array if roles are chained)
   var suggestedRoleSets = [
-    ['Merlin', 'Percival', 'Servant', 'Morgana', 'Minion'],
-    ['Merlin', 'Tristan', 'Isolde', 'Minion', 'Minion'],
-    ['Servant', 'Tristan', 'Isolde', 'Oberon', 'Minion'],
-    ['Merlin Pure', 'Percival', 'Servant', 'Morgana', 'Minion'],
-    ['Merlin', 'Servant', 'Servant', 'Morgana', 'Oberon']
+    ['Merlin', 'Percival', 'Servant', 'Morgana', 'Assassin'],
+    ['Merlin', 'Tristan', 'Isolde', 'Minion', 'Assassin'],
+    ['Servant', 'Tristan', 'Isolde', 'Oberon', 'Assassin'],
+    ['Merlin Pure', 'Percival', 'Servant', 'Morgana', 'Assassin'],
+    ['Merlin', 'Servant', 'Servant', ['Morgana', 'Assassin'], 'Oberon']
   ];
   var suggestedRoleSetIndex = 0; // Track which suggested set to use next
   var prefillSuggested = false; // Track checkbox state

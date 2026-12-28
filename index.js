@@ -941,14 +941,18 @@ io.on('connection', (socket) => {
           if (shouldTriggerAssassin) {
             assassinPhase = true;
             
-            // Randomly select an evil team member to be the assassin
-            var evilPlayers = players.filter(function(player) {
-              return isEvilPlayer(player.username);
+            // The assassin is the player holding that role, or any evil player if nobody does
+            var assassinCandidates = players.filter(function(player) {
+              return hasRole(player.username, 'Assassin');
             });
+            if (assassinCandidates.length === 0) {
+              assassinCandidates = players.filter(function(player) {
+                return isEvilPlayer(player.username);
+              });
+            }
             
-            if (evilPlayers.length > 0) {
-              // Randomly select one evil player
-              var assassinPlayer = evilPlayers[Math.floor(Math.random() * evilPlayers.length)];
+            if (assassinCandidates.length > 0) {
+              var assassinPlayer = assassinCandidates[Math.floor(Math.random() * assassinCandidates.length)];
               
               // Determine who the assassin needs to kill
               var assassinTargets = [];
