@@ -531,6 +531,16 @@ io.on('connection', (socket) => {
 
   // Handle role assignment request
   socket.on('assign roles', (data) => {
+    // Every connected player needs a role. Clients check this too, but someone may have just joined
+    if (!data || !Array.isArray(data.selectedRoles) || !Array.isArray(data.players) ||
+        data.selectedRoles.length !== players.length ||
+        !players.every(function(player) { return data.players.includes(player.username); })) {
+      socket.emit('role assignment error', {
+        message: 'Every player needs a role before the game can start.'
+      });
+      return;
+    }
+    
     if (data.selectedRoles && Array.isArray(data.selectedRoles) && 
         data.players && Array.isArray(data.players)) {
       
