@@ -1,11 +1,24 @@
 $(function() {
   var FADE_TIME = 150; // ms
   var TYPING_TIMER_LENGTH = 400; // ms
+  // Shield colours. White text is readable on all of them.
   var COLORS = [
-    '#e6194b', '#3cb44b', '#4363d8', '#f58231',
-    '#911eb4', '#42d4f4', '#f032e6', '#bfef45',
-    '#e6beff', '#469990'
+    '#a33a3f', '#2d7a4e', '#3a62b3', '#ad5518',
+    '#7c4097', '#1c7682', '#ac3b74', '#687021',
+    '#5d58aa', '#4a6474'
   ];
+  // Shapes drawn on the shields (48 x 56), so that colour is not the only difference between players
+  var SHIELD_PATTERNS = [
+    'M24 2H46V26C46 40 36 49 24 54Z', // Half
+    'M2 40L24 18L46 40V54H2Z', // Chevron
+    'M2 2H46L2 46Z', // Diagonal
+    'M24 2H46V28H24ZM2 28H24V54H2Z', // Quarters
+    'M2 2H46V15H2Z' // Band
+  ];
+  var SHIELD_OUTLINE = 'M2 2H46V26C46 40 36 49 24 54C12 49 2 40 2 26Z';
+
+  // Turn off jQuery's fades and slides for people who ask for less motion
+  $.fx.off = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   // Initialize variables
   var $window = $(window);
@@ -61,6 +74,8 @@ $(function() {
   var $questTokensContainer = $('#questTokensContainer');
   var $collapseButton = $('#collapseButton');
   var $roleAssignmentContent = $('.roleAssignmentContent');
+  var $roleAssignmentError = $('#roleAssignmentError');
+  var $gameStatus = $('#gameStatus'); // Who the game is waiting for
   var roleAssignmentCollapsed = false;
 
   // Role sets state - array of role set objects, each is {username: [role, ...]}
@@ -122,6 +137,12 @@ $(function() {
   var pendingLadyTarget = null; // Stores the chosen player waiting for confirmation
   var ladyEligiblePlayers = []; // Players this holder can choose
 
+  // Display state for the middle of the table
+  var gameInProgress = false; // From role assignment to game over
+  var proposedTeam = []; // The team being voted on or on its quest
+  var ladyChoosing = false; // True while the holder is choosing
+  var tableNotice = null; // {title, detail} shown instead of the current quest
+
   // Personal rename mappings: {originalName: renamedName}
   var personalRenames = {};
   
@@ -145,48 +166,48 @@ $(function() {
     }
   };
 
-  // Action buttons management
-  const showActionButtons = (buttons) => {
+  // Build an inline icon from the sprite in index.html
+  const createIcon = (id) => $('<svg class="icon" aria-hidden="true" focusable="false"><use href="#' + id + '"></use></svg>');
+
+  // Fill the action area. Prompts and buttons both go through here
+  const showActionContent = (elements) => {
     // Stop any ongoing animations and immediately show
-    $actionButtons.stop(true, true).empty();
+    $actionButtons.stop(true, true).empty().append(elements);
+    $actionButtons.fadeIn(200);
+  };
+
+  // Build the question above the buttons. boldText is optional
+  const createActionPrompt = (text, boldText) => {
+    var $prompt = $('<div class="actionButtonMessage"></div>').text(applyRenamesToString(text));
+    if (boldText) {
+      $prompt.append($('<strong>').text(applyRenamesToString(boldText)));
+    }
+    return $prompt;
+  };
+
+  // Show only a line of text, while the player has to do something else than press a button
+  const showActionMessage = (message) => {
+    showActionContent(createActionPrompt(message));
+  };
+
+  // Action buttons management
+  // button.class sets the look: isApprove, isGood, isBad, isLady, isPrimary or isQuiet.
+  // prompt is an optional element from createActionPrompt
+  const showActionButtons = (buttons, prompt) => {
+    var $row = $('<div class="actionButtonRow"></div>');
     
     buttons.forEach(function(button) {
-      var $button = $('<button class="actionButton">')
+      var $button = $('<button type="button" class="actionButton">')
         .text(button.text)
-        .addClass(button.class || '')
-        .css({
-          backgroundColor: button.color || '#4CAF50',
-          color: '#fff',
-          border: 'none',
-          padding: '15px 30px',
-          fontSize: '16px',
-          fontWeight: '700',
-          cursor: 'pointer',
-          borderRadius: '8px',
-          margin: '5px',
-          transition: 'all 0.2s ease',
-          boxShadow: '0 2px 4px rgba(0,0,0,0.2)'
-        });
-      
-      $button.on('mouseenter', function() {
-        $(this).css({
-          transform: 'scale(1.05)',
-          boxShadow: '0 4px 8px rgba(0,0,0,0.3)'
-        });
-      });
-      
-      $button.on('mouseleave', function() {
-        $(this).css({
-          transform: 'scale(1)',
-          boxShadow: '0 2px 4px rgba(0,0,0,0.2)'
-        });
-      });
-      
+        .addClass(button.class || (button.color ? '' : 'isPrimary'));
+      if (button.color) {
+        $button.css('backgroundColor', button.color);
+      }
       $button.on('click', button.handler);
-      $actionButtons.append($button);
+      $row.append($button);
     });
     
-    $actionButtons.fadeIn(200);
+    showActionContent([prompt, $row]);
   };
 
   const hideActionButtons = () => {
@@ -194,12 +215,6 @@ $(function() {
     $actionButtons.stop(true, true).fadeOut(200, function() {
       $(this).empty();
     });
-  };
-
-  const showActionMessage = (message) => {
-    $actionButtons.stop(true, true).empty()
-      .append($('<div class="actionButtonMessage"></div>').text(message))
-      .fadeIn(200);
   };
 
   // Stop offering the Agitator's flip
@@ -217,7 +232,7 @@ $(function() {
       showActionButtons([
         {
           text: 'Flip vote',
-          color: '#f44336',
+          class: 'isBad',
           handler: function() {
             socket.emit('submit flip', {
               target: pendingFlipTarget
@@ -230,14 +245,14 @@ $(function() {
         },
         {
           text: 'Cancel',
-          color: '#666',
+          class: 'isQuiet',
           handler: function() {
             pendingFlipTarget = null;
             updatePlayerCircle();
             updateActionButtons(); // Show the quest vote or message again
           }
         }
-      ]);
+      ], createActionPrompt('Secretly flip the vote of ', pendingFlipTarget));
       return;
     }
     
@@ -246,14 +261,14 @@ $(function() {
       showActionButtons([
         {
           text: 'Confirm',
-          color: '#4CAF50',
+          class: 'isPrimary',
           handler: function() {
             socket.emit('submit quest vote', {
               vote: pendingQuestVote
             });
             log('You voted: ' + (pendingQuestVote === 'y' ? 'Success' : 'Fail'), {
               prepend: false,
-              color: pendingQuestVote === 'y' ? '#4CAF50' : '#f44336'
+              tone: 'private'
             });
             pendingQuestVote = null;
             isQuestVoting = false;
@@ -263,7 +278,7 @@ $(function() {
         },
         {
           text: 'Cancel',
-          color: '#f44336',
+          class: 'isQuiet',
           handler: function() {
             pendingQuestVote = null;
             log('Quest vote cancelled. You were selected for quest ' + currentQuestIndex + '. Succeed or Fail?', {
@@ -272,7 +287,7 @@ $(function() {
             updateActionButtons(); // Refresh buttons to show succeed/fail
           }
         }
-      ]);
+      ], createActionPrompt('Your quest card: ', pendingQuestVote === 'y' ? 'Success' : 'Fail'));
       return;
     }
     
@@ -281,35 +296,36 @@ $(function() {
       showActionButtons([
         {
           text: 'Succeed',
-          color: '#4CAF50',
+          class: 'isGood',
           handler: function() {
             pendingQuestVote = 'y';
             log('You have selected Success. Confirm?', {
-              prepend: false,
-              color: '#4CAF50'
+              prepend: false
             });
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         },
         {
           text: 'Fail',
-          color: '#f44336',
+          class: 'isBad',
           handler: function() {
             pendingQuestVote = 'n';
             log('You have selected Fail. Confirm?', {
-              prepend: false,
-              color: '#f44336'
+              prepend: false
             });
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         }
-      ].slice(0, canFailQuest ? 2 : 1));
+      ].slice(0, canFailQuest ? 2 : 1), createActionPrompt('You are on quest ' + currentQuestIndex + '. ' +
+        (!canFailQuest ? 'You have flipped a vote, so you can only Succeed.' :
+          flipTargets.length > 0 ? 'Play a card, or choose a team member at the table to flip their vote.' :
+          'Play a card in secret.')));
       return;
     }
     
     // Agitator - can choose a player to flip
     if (flipTargets.length > 0) {
-      showActionMessage('Click on a team member to flip their vote, or wait');
+      showActionMessage('Choose a team member at the table to flip their vote, or wait');
       return;
     }
     
@@ -318,14 +334,14 @@ $(function() {
       showActionButtons([
         {
           text: 'Confirm',
-          color: '#4CAF50',
+          class: 'isPrimary',
           handler: function() {
             socket.emit('submit vote', {
               vote: pendingVote
             });
             log('You voted: ' + (pendingVote === 'y' ? 'Approve' : 'Reject'), {
               prepend: false,
-              color: pendingVote === 'y' ? '#4CAF50' : '#f44336'
+              tone: 'private'
             });
             pendingVote = null;
             isVoting = false;
@@ -334,16 +350,16 @@ $(function() {
         },
         {
           text: 'Cancel',
-          color: '#f44336',
+          class: 'isQuiet',
           handler: function() {
             pendingVote = null;
-            log('Vote cancelled. Vote on team:', {
+            log('Vote cancelled. Vote again.', {
               prepend: false
             });
             updateActionButtons(); // Refresh buttons to show approve/reject
           }
         }
-      ]);
+      ], createActionPrompt('Your vote: ', pendingVote === 'y' ? 'Approve' : 'Reject'));
       return;
     }
     
@@ -352,29 +368,27 @@ $(function() {
       showActionButtons([
         {
           text: 'Approve',
-          color: '#4CAF50',
+          class: 'isApprove',
           handler: function() {
             pendingVote = 'y';
             log('You selected: Approve. Confirm?', {
-              prepend: false,
-              color: '#4CAF50'
+              prepend: false
             });
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         },
         {
           text: 'Reject',
-          color: '#f44336',
+          class: 'isBad',
           handler: function() {
             pendingVote = 'n';
             log('You selected: Reject. Confirm?', {
-              prepend: false,
-              color: '#f44336'
+              prepend: false
             });
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         }
-      ]);
+      ], createActionPrompt('Vote on team: ', proposedTeam.join(', ')));
       return;
     }
     
@@ -383,14 +397,14 @@ $(function() {
       showActionButtons([
         {
           text: 'Confirm Guess',
-          color: '#f44336',
+          class: 'isBad',
           handler: function() {
             socket.emit('submit assassin guess', {
               guess: pendingAssassinGuess
             });
             log('You guessed: ' + pendingAssassinGuess, {
               prepend: false,
-              color: '#f44336'
+              tone: 'private'
             });
             pendingAssassinGuess = null;
             isAssassinPhase = false;
@@ -400,26 +414,24 @@ $(function() {
         },
         {
           text: 'Cancel',
-          color: '#666',
+          class: 'isQuiet',
           handler: function() {
             pendingAssassinGuess = null;
-            log('Assassin guess cancelled. Click on a good team player name in the circle above to make your guess.', {
+            log('Assassin guess cancelled. Choose a good team player at the table to make your guess.', {
               prepend: false
             });
             updatePlayerCircle();
             updateActionButtons(); // Show message again
           }
         }
-      ]);
+      ], createActionPrompt('Your guess: ', pendingAssassinGuess));
       return;
     }
     
     // Assassin phase - waiting for player selection
     if (isAssassinPhase && pendingAssassinGuess === null) {
       // Show message to select a player
-      var $message = $('<div class="actionButtonMessage">Click on a good team player to make your guess</div>');
-      $actionButtons.stop(true, true).empty().append($message);
-      $actionButtons.fadeIn(200);
+      showActionMessage('Choose a good team player at the table to make your guess');
       return;
     }
     
@@ -428,7 +440,7 @@ $(function() {
       showActionButtons([
         {
           text: 'Confirm',
-          color: '#1E88E5',
+          class: 'isLady',
           handler: function() {
             socket.emit('submit lady choice', {
               target: pendingLadyTarget
@@ -441,22 +453,20 @@ $(function() {
         },
         {
           text: 'Cancel',
-          color: '#666',
+          class: 'isQuiet',
           handler: function() {
             pendingLadyTarget = null;
             updatePlayerCircle();
             updateActionButtons(); // Show message again
           }
         }
-      ]);
+      ], createActionPrompt('Use the Lady of the Lake on ', pendingLadyTarget));
       return;
     }
     
     // Lady of the Lake - waiting for player selection
     if (isLadyPhase) {
-      var $ladyMessage = $('<div class="actionButtonMessage">Click on a player to use the Lady of the Lake</div>');
-      $actionButtons.stop(true, true).empty().append($ladyMessage);
-      $actionButtons.fadeIn(200);
+      showActionMessage('Choose a player at the table to use the Lady of the Lake on');
       return;
     }
     
@@ -466,7 +476,7 @@ $(function() {
         showActionButtons([
           {
             text: 'Confirm Team',
-            color: '#4CAF50',
+            class: 'isPrimary',
             handler: function() {
               socket.emit('confirm team', {
                 team: selectedTeam
@@ -485,23 +495,21 @@ $(function() {
             }
           },
           {
-            text: 'Cancel',
-            color: '#f44336',
+            text: 'Clear Team',
+            class: 'isQuiet',
             handler: function() {
-              // Cancel team selection - reset state
-              isSelectingTeam = false;
+              // Start the selection again. The server does not repeat its request
               selectedTeam = [];
-              $('.teamPreview').remove();
+              updateTeamPreview();
               updatePlayerCircle();
-              hideActionButtons();
+              updateActionButtons();
             }
           }
         ]);
       } else {
         // Show message that team is incomplete
-        var $message = $('<div class="actionButtonMessage">Select ' + (requiredTeamSize - selectedTeam.length) + ' more player(s)</div>');
-        $actionButtons.empty().append($message);
-        $actionButtons.fadeIn(200);
+        var remaining = requiredTeamSize - selectedTeam.length;
+        showActionMessage('You lead quest ' + currentQuestIndex + '. Select ' + remaining + ' more player' + (remaining === 1 ? '' : 's') + ' at the table');
       }
       return;
     }
@@ -510,42 +518,109 @@ $(function() {
     hideActionButtons();
   };
 
+  // Build a player's shield: their colour and pattern with the first letters of their name
+  const createShield = (user, displayName) => {
+    var pattern = SHIELD_PATTERNS[getUsernameHash(user) % SHIELD_PATTERNS.length];
+    var $shield = $('<span class="shield" aria-hidden="true">' +
+      '<svg viewBox="0 0 48 56" focusable="false">' +
+      '<path class="shieldField" d="' + SHIELD_OUTLINE + '"/>' +
+      '<path class="shieldPattern" d="' + pattern + '"/>' +
+      '<path class="shieldEdge" d="' + SHIELD_OUTLINE + '"/>' +
+      '</svg></span>');
+    return $shield.append($('<span class="shieldInitials"></span>').text(displayName.slice(0, 2)));
+  };
+
+  // Build a round badge for a seat, e.g. createBadge('leaderCrown', createIcon('iconCrown'), 'Leader')
+  const createBadge = (className, content, label) => {
+    return $('<span class="badge"></span>').addClass(className).attr('title', label).append(content);
+  };
+
+  // Draw the table top, with a line between each pair of neighbours
+  const createTableTop = (numSeats) => {
+    var lines = '';
+    for (var i = 0; i < numSeats && numSeats > 1; i++) {
+      var angle = (-90 + (360 / numSeats) * (i + 0.5)) * (Math.PI / 180);
+      lines += 'M100 100L' + (100 + 88 * Math.cos(angle)).toFixed(1) + ' ' + (100 + 88 * Math.sin(angle)).toFixed(1);
+    }
+    return $('<svg class="tableTop" viewBox="0 0 200 200" preserveAspectRatio="none" aria-hidden="true" focusable="false">' +
+      '<circle class="tableRim" cx="100" cy="100" r="99"/>' +
+      '<circle class="tableWood" cx="100" cy="100" r="93"/>' +
+      '<circle class="tableInlay" cx="100" cy="100" r="88"/>' +
+      '<path class="tableLines" d="' + lines + '"/>' +
+      '<circle class="tableHub" cx="100" cy="100" r="52"/>' +
+      '</svg>');
+  };
+
+  // Describe the current state in the middle of the table
+  const createTableCentre = () => {
+    var numPlayers = connectedUsers.length;
+    var title, details;
+    if (tableNotice) {
+      title = tableNotice.title;
+      details = [tableNotice.detail];
+    } else if (!gameInProgress) {
+      title = numPlayers + (numPlayers === 1 ? ' player' : ' players');
+      details = [numPlayers < 5 ? 'Avalon needs at least 5' : 'Choose roles to begin'];
+    } else if (ladyChoosing) {
+      title = 'Lady of the Lake';
+      details = [applyPersonalRename(ladyHolder) + ' is choosing'];
+    } else {
+      title = 'Quest ' + currentQuestIndex;
+      details = ['Team of ' + getQuestSize(currentQuestIndex, Math.min(Math.max(numPlayers, 5), 10)), 'Vote ' + currentVoteTrack + ' of 5'];
+    }
+    var $centre = $('<div class="tableCentre"></div>').append($('<div class="tableCentreTitle"></div>').text(title));
+    details.forEach(function(detail) {
+      $centre.append($('<div class="tableCentreDetail"></div>').text(detail || ''));
+    });
+    return $centre;
+  };
+
   // Update the player circle visualization
   const updatePlayerCircle = () => {
+    // Drawing the seats again would lose the keyboard focus, so remember it
+    var focusedUser = $(document.activeElement).closest('.playerCircleItem').data('username');
+    
     $playerCircleContainer.empty();
     
     if (connectedUsers.length === 0) {
       return;
     }
     
-    var $circle = $('<div class="playerCircle"></div>');
-    var centerX = 100; // Center of the 200px container
-    var centerY = 100;
-    var radius = 70; // Radius of the circle
+    var numSeats = connectedUsers.length;
+    var $circle = $('<div class="playerCircle"></div>')
+      .append(createTableTop(numSeats), createTableCentre());
+    $circle[0].style.setProperty('--rows', Math.floor(numSeats / 2) + 1);
     
-    // Position players in a circle, starting from top (12 o'clock) and going clockwise
+    // Position players in a circle, starting from top (12 o'clock) and going clockwise.
+    // style.css turns these into positions: --x and --y (-1 to 1) for the round table, and
+    // --column (-1, 0 or 1) and --row for the narrow one
     connectedUsers.forEach(function(user, index) {
       // Calculate angle: start at -90 degrees (top) and go clockwise
       // -90 degrees = top, 0 degrees = right, 90 degrees = bottom, 180 degrees = left
-      var angle = (-90 + (360 / connectedUsers.length) * index) * (Math.PI / 180);
-      
-      // Calculate position
-      var x = centerX + radius * Math.cos(angle) - 30; // -30 to center the 60px item
-      var y = centerY + radius * Math.sin(angle) - 30;
+      var angle = (-90 + (360 / numSeats) * index) * (Math.PI / 180);
+      var isMiddle = index === 0 || index * 2 === numSeats;
       
       // Apply personal rename for display
       var displayName = applyPersonalRename(user);
+      var isYou = user === username;
+      var labels = [displayName + (isYou ? ' (you)' : '')]; // Read out by screen readers
       
       // Create player item
-      var $playerItem = $('<div class="playerCircleItem"></div>')
-        .text(displayName)
-        .css({
-          left: x + 'px',
-          top: y + 'px',
-          backgroundColor: getUsernameColor(user),
-          color: '#fff'
-        })
+      var $playerItem = $('<button type="button" class="playerCircleItem"></button>')
+        .append(createShield(user, displayName))
+        .append($('<span class="seatName"></span>').text(displayName))
+        .toggleClass('isYou', isYou)
         .data('username', user);
+      if (isYou) {
+        $playerItem.find('.seatName').append('<span class="seatYou">you</span>');
+      }
+      
+      var seatStyle = $playerItem[0].style;
+      seatStyle.setProperty('--x', Math.cos(angle).toFixed(4));
+      seatStyle.setProperty('--y', Math.sin(angle).toFixed(4));
+      seatStyle.setProperty('--column', isMiddle ? 0 : (index * 2 < numSeats ? 1 : -1));
+      seatStyle.setProperty('--row', index * 2 <= numSeats ? index : numSeats - index);
+      seatStyle.setProperty('--seat-color', getUsernameColor(user));
       
       // Add right-click handler for renaming
       $playerItem.on('contextmenu', function(e) {
@@ -554,16 +629,17 @@ $(function() {
         showRenamePrompt(user, displayName);
       });
       
+      // Ring the players on the proposed team
+      if (proposedTeam.indexOf(user) !== -1) {
+        $playerItem.addClass('onTeam');
+        labels.push('on the proposed team');
+      }
+      
       // Make clickable if user is leader and team selection is active
       if (isSelectingTeam && username === connectedUsers[0]) {
-        $playerItem.addClass('clickable');
-        $playerItem.css('cursor', 'pointer');
-        
         // Check if this player is selected
-        if (selectedTeam.indexOf(user) !== -1) {
-          $playerItem.addClass('selected');
-          $playerItem.css('border', '3px solid #FFD700');
-        }
+        var isSelected = selectedTeam.indexOf(user) !== -1;
+        $playerItem.addClass('clickable').toggleClass('selected', isSelected).attr('aria-pressed', isSelected);
         
         // Add click handler to toggle selection
         $playerItem.on('click', function() {
@@ -574,15 +650,13 @@ $(function() {
             // Add to selection if not already selected and under size limit
             if (selectedTeam.length < requiredTeamSize) {
               selectedTeam.push(clickedUser);
-              $(this).addClass('selected');
-              $(this).css('border', '3px solid #FFD700');
             }
           } else {
             // Remove from selection
             selectedTeam.splice(index, 1);
-            $(this).removeClass('selected');
-            $(this).css('border', '2px solid #333');
           }
+          var isNowSelected = selectedTeam.indexOf(clickedUser) !== -1;
+          $(this).toggleClass('selected', isNowSelected).attr('aria-pressed', isNowSelected);
           
           // Update preview
           updateTeamPreview();
@@ -596,7 +670,6 @@ $(function() {
       // Only make good team players clickable
       if (isAssassinPhase && pendingAssassinGuess === null && goodTeamPlayers.indexOf(user) !== -1) {
         $playerItem.addClass('clickable');
-        $playerItem.css('cursor', 'pointer');
         
         // Add click handler for assassin guess
         $playerItem.on('click', function() {
@@ -606,7 +679,7 @@ $(function() {
           if (goodTeamPlayers.indexOf(clickedUser) === -1) {
             log('You can only guess players on the good team.', {
               prepend: false,
-              color: '#f44336'
+              tone: 'error'
             });
             return;
           }
@@ -617,11 +690,10 @@ $(function() {
             pendingAssassinGuess = clickedUser;
             
             // Immediately disable all click handlers to prevent rapid clicking
-            $('.playerCircleItem').off('click').removeClass('clickable').css('cursor', 'default');
+            $('.playerCircleItem').off('click').removeClass('clickable');
             
             log('You guessed: ' + clickedUser + '. Confirm?', {
-              prepend: false,
-              color: '#f44336'
+              prepend: false
             });
             
             // Update player circle to show selection
@@ -635,29 +707,28 @@ $(function() {
       
       // Gray out evil team players during assassin phase
       if (isAssassinPhase && goodTeamPlayers.length > 0 && goodTeamPlayers.indexOf(user) === -1) {
-        $playerItem.css('opacity', '0.5');
-        $playerItem.css('cursor', 'not-allowed');
+        $playerItem.addClass('ineligible').attr('aria-disabled', true);
       }
       
       // Highlight if this is the pending assassin guess
       if (isAssassinPhase && pendingAssassinGuess === user) {
-        $playerItem.addClass('selected');
-        $playerItem.css('border', '3px solid #f44336');
+        $playerItem.addClass('selected isTarget');
+        labels.push('selected');
       }
       
       // Let the Lady of the Lake holder choose an eligible player
       if (isLadyPhase) {
         if (ladyEligiblePlayers.indexOf(user) === -1) {
-          $playerItem.css({ opacity: '0.5', cursor: 'not-allowed' });
+          $playerItem.addClass('ineligible').attr('aria-disabled', true);
         } else if (pendingLadyTarget === user) {
           $playerItem.addClass('selected');
+          labels.push('selected');
         } else if (pendingLadyTarget === null) {
-          $playerItem.addClass('clickable').css('cursor', 'pointer');
+          $playerItem.addClass('clickable');
           $playerItem.on('click', function() {
             pendingLadyTarget = user;
             log('Use the Lady of the Lake on ' + user + '? Confirm?', {
-              prepend: false,
-              color: '#1E88E5'
+              prepend: false
             });
             updatePlayerCircle();
             updateActionButtons();
@@ -669,8 +740,9 @@ $(function() {
       if (flipTargets.indexOf(user) !== -1) {
         if (pendingFlipTarget === user) {
           $playerItem.addClass('selected');
+          labels.push('selected');
         } else {
-          $playerItem.addClass('clickable').css('cursor', 'pointer');
+          $playerItem.addClass('clickable');
           $playerItem.on('click', function() {
             pendingFlipTarget = user;
             updatePlayerCircle();
@@ -679,28 +751,16 @@ $(function() {
         }
       }
       
-      $circle.append($playerItem);
-      
       // Mark the Lady of the Lake holder
       if (user === ladyHolder) {
-        $playerItem.attr('title', 'Holds the Lady of the Lake');
-        var $lady = $('<div class="ladyMarker">🧜‍♀️</div>')
-          .css({
-            left: (x + 30) + 'px', // Center of the player item
-            // Over the top edge, or the bottom edge if the leader's crown is at the top
-            top: (index === 0 ? y + 44 : y - 16) + 'px'
-          });
-        $circle.append($lady);
+        $playerItem.append(createBadge('ladyMarker', '🧜‍♀️', 'Holds the Lady of the Lake'));
+        labels.push('holds the Lady of the Lake');
       }
       
       // Add crown symbol over the first player (leader)
       if (index === 0) {
-        var $crown = $('<div class="leaderCrown">♔</div>')
-          .css({
-            left: (x + 30) + 'px', // Center of the player item (x + 30 = center of 60px item)
-            top: (y - 15) + 'px'   // Above the player item
-          });
-        $circle.append($crown);
+        $playerItem.append(createBadge('leaderCrown', createIcon('iconCrown'), 'Leader'));
+        labels.push('leader');
       }
       
       // Add hammer symbol over the player who will be leader on vote 5
@@ -709,17 +769,27 @@ $(function() {
         var votesUntilVote5 = 5 - currentVoteTrack;
         var vote5LeaderIndex = votesUntilVote5 % connectedUsers.length;
         if (index === vote5LeaderIndex) {
-          var $hammer = $('<div class="leaderHammer">⚒</div>')
-            .css({
-              left: (x + 30) + 'px', // Center of the player item
-              top: (y + 40) + 'px'   // Half on the bottom of the player item (player item is 60px tall)
-            });
-          $circle.append($hammer);
+          $playerItem.append(createBadge('leaderHammer', createIcon('iconHammer'), 'Leader on vote 5'));
+          labels.push('leader on vote 5');
         }
       }
+      
+      $playerItem.attr('aria-label', labels.join(', ')).attr('title', 'Right-click to rename ' + displayName);
+      $circle.append($playerItem);
     });
     
     $playerCircleContainer.append($circle);
+    
+    if (focusedUser) {
+      findSeat(focusedUser).focus();
+    }
+  };
+
+  // Find a player's seat at the table
+  const findSeat = (user) => {
+    return $('.playerCircleItem').filter(function() {
+      return $(this).data('username') === user;
+    });
   };
 
   // Get quest size based on quest index and number of players
@@ -796,6 +866,33 @@ $(function() {
     return tooltipParts.join('\n');
   };
 
+  // Attach a tooltip that opens on hover, focus or tap, and always fits in the window
+  const attachTooltip = ($target, $tooltip) => {
+    var show = function() {
+      var target = $target[0].getBoundingClientRect();
+      var width = Math.min(320, window.innerWidth - 24);
+      var left = target.left + target.width / 2 - width / 2;
+      var top = target.bottom + 8;
+      $tooltip.css({
+        left: Math.max(12, Math.min(left, window.innerWidth - width - 12)),
+        top: top,
+        width: width,
+        maxHeight: window.innerHeight - top - 12
+      }).addClass('isOpen');
+    };
+    var hide = function() {
+      $tooltip.removeClass('isOpen');
+    };
+    $target.addClass('hasTooltip').attr('tabindex', 0).append($tooltip)
+      .on('mouseenter focus', show)
+      .on('mouseleave blur', hide)
+      .on('keydown', function(e) {
+        if (e.which === 27) { // Escape
+          hide();
+        }
+      });
+  };
+
   // Initialize quest tokens
   const initializeQuestTokens = () => {
     $questTokensContainer.empty();
@@ -816,16 +913,17 @@ $(function() {
       var $questToken = $('<div class="questToken"></div>');
       
       // Add quest label at the top
-      var $questLabel = $('<div class="questTokenLabel">quest ' + i + '</div>');
+      var $questLabel = $('<div class="questTokenLabel">Quest ' + i + '</div>');
       $questToken.append($questLabel);
       
-      // Add quest size number in the middle
+      // Add quest size number in the middle, and what it means underneath
       var $questSize = $('<div class="questTokenSize">' + questSize + '</div>');
-      $questToken.append($questSize);
+      var $questNote = $('<div class="questTokenNote">' + questSize + ' players</div>');
+      $questToken.append($questSize, $questNote);
       
       // Add active marker based on currentQuestIndex
       if (i === currentQuestIndex) {
-        $questToken.addClass('active');
+        $questToken.addClass('active').attr('aria-current', 'step');
         var $marker = $('<div class="questTokenMarker"></div>');
         $questToken.append($marker);
       }
@@ -843,8 +941,12 @@ $(function() {
       // Add success/fail styling based on quest results
       if (questResults[i] === 'success') {
         $questToken.addClass('success');
+        $questSize.empty().append(createIcon('iconGrail'));
+        $questNote.text('Success');
       } else if (questResults[i] === 'fail') {
         $questToken.addClass('fail');
+        $questSize.empty().append(createIcon('iconFail'));
+        $questNote.text('Fail');
       }
       
       // Add custom tooltip with vote and mission history
@@ -853,9 +955,7 @@ $(function() {
         // Only show tooltip if there's actual history to display
         var $tooltip = $('<div class="questTokenTooltip"></div>')
           .text(tooltipText);
-        $questToken.append($tooltip);
-        // Enable pointer events for tooltip hover
-        $questToken.css('cursor', 'help');
+        attachTooltip($questToken, $tooltip);
       }
       
       $questTokens.append($questToken);
@@ -869,14 +969,11 @@ $(function() {
 
   // Find vote data for a specific vote track number
   const findVoteByTrack = (voteTrackNumber) => {
-    // Search through all quests' vote histories to find the vote with matching voteTrack
-    for (var questIndex in voteHistory) {
-      if (voteHistory[questIndex] && Array.isArray(voteHistory[questIndex])) {
-        for (var i = 0; i < voteHistory[questIndex].length; i++) {
-          if (voteHistory[questIndex][i].voteTrack === voteTrackNumber) {
-            return voteHistory[questIndex][i];
-          }
-        }
+    // Votes start at 1 again on each quest, so only look at the current one
+    var votes = voteHistory[currentQuestIndex] || [];
+    for (var i = 0; i < votes.length; i++) {
+      if (votes[i].voteTrack === voteTrackNumber) {
+        return votes[i];
       }
     }
     return null;
@@ -931,9 +1028,15 @@ $(function() {
       
       // Add active highlight based on currentVoteTrack
       if (i === currentVoteTrack) {
-        $voteTile.addClass('active');
+        $voteTile.addClass('active').attr('aria-current', 'step');
         var $marker = $('<div class="questTokenMarker"></div>');
         $voteTile.append($marker);
+      } else if (i < currentVoteTrack) {
+        $voteTile.addClass('spent').attr('title', 'Team rejected');
+      }
+      
+      if (i === 5) {
+        $voteTile.addClass('last').attr('title', 'If this team is rejected, evil wins');
       }
       
       // Add tooltip if vote data exists for this vote track
@@ -941,8 +1044,7 @@ $(function() {
       if (tooltipText) {
         var $tooltip = $('<div class="voteTrackTileTooltip"></div>')
           .text(tooltipText);
-        $voteTile.append($tooltip);
-        $voteTile.css('cursor', 'help');
+        attachTooltip($voteTile, $tooltip);
       }
       
       $voteTrackTiles.append($voteTile);
@@ -1014,8 +1116,9 @@ $(function() {
       selectedTeam = [];
       
       // Send private message to leader
-      log('You are the leader. Select a team of ' + questSize + ' players for Quest ' + questIndex + '. Click on player tiles to select them, then confirm with the button.', {
-        prepend: false
+      log('You are the leader. Select a team of ' + questSize + ' players for Quest ' + questIndex + '. Select them at the table, then confirm.', {
+        prepend: false,
+        tone: 'private'
       });
       
       // Update player circle to make tiles clickable
@@ -1049,10 +1152,7 @@ $(function() {
       previewText += renamedTeam.join(', ');
     }
     
-    var $preview = $('<li class="log teamPreview">' + previewText + '</li>');
-    addMessageElement($preview, {
-      prepend: false
-    });
+    $('<div class="teamPreview"></div>').text(previewText).insertBefore($actionButtons);
   };
 
   // Check if two roles can be held by the same player (keep in sync with index.js)
@@ -1088,7 +1188,7 @@ $(function() {
       var key = username + '_' + roleSetIndex + '_' + position;
       
       // Check if this dropdown is currently open (focused or has mouse over)
-      var isFocused = document.activeElement === this[0];
+      var isFocused = document.activeElement === this;
       var isOpen = isFocused || openDropdowns[key];
       
       if (isOpen) {
@@ -1107,13 +1207,18 @@ $(function() {
     
     // Create a row for each role set
     roleSets.forEach(function(roleSet, roleSetIndex) {
-      var $roleSetRow = $('<div class="roleSetRow"></div>');
+      var $roleSet = $('<section class="roleSet"></section>').attr('aria-label', 'Role set ' + (roleSetIndex + 1));
+      var $roleSetHeader = $('<div class="roleSetHeader"></div>')
+        .append($('<span class="roleSetTitle"></span>').text('Role set ' + (roleSetIndex + 1)))
+        .append($('<span class="roleSetSummary"></span>').text(getRoleSetSummary(roleSet)))
+        .appendTo($roleSet);
+      var $roleSetRow = $('<div class="roleSetRow"></div>').appendTo($roleSet);
       
-      // Add delete button on the left side (only if there's more than one role set)
+      // Add delete button in the header (only if there's more than one role set)
       if (roleSets.length > 1) {
-        var $deleteButton = $('<button class="deleteRoleSetButton">×</button>')
+        var $deleteButton = $('<button type="button" class="deleteRoleSetButton">Delete</button>')
           .attr('data-role-set-index', roleSetIndex)
-          .attr('title', 'Delete role set');
+          .attr('aria-label', 'Delete role set ' + (roleSetIndex + 1));
         
         $deleteButton.on('click', function() {
           var index = parseInt($(this).attr('data-role-set-index'));
@@ -1122,11 +1227,13 @@ $(function() {
           });
         });
         
-        $roleSetRow.append($deleteButton);
+        $roleSetHeader.append($deleteButton);
       }
       
-      // Create a dropdown for each connected player in this role set
-      connectedUsers.forEach(function(user) {
+      // Create one role slot per connected player. Slots are stored under a username, but the
+      // roles are shuffled when they are dealt, so don't show whose name a slot is under.
+      connectedUsers.forEach(function(user, slotIndex) {
+        var slotName = 'role ' + (slotIndex + 1);
         var $playerItem = $('<div class="playerRoleItem"></div>');
         
         // One dropdown per role in the slot, plus an empty one if another role can be added
@@ -1139,7 +1246,8 @@ $(function() {
           var $roleSelect = $('<select></select>')
             .attr('data-username', user)
             .attr('data-role-set-index', roleSetIndex)
-            .attr('data-position', position);
+            .attr('data-position', position)
+            .attr('aria-label', (isAddControl ? 'Combine another role with ' + slotName : 'Role ' + (slotIndex + 1)));
         
           // Add empty option
           $('<option></option>').attr('value', '').text(isAddControl ? '+' : 'No role').appendTo($roleSelect);
@@ -1205,12 +1313,13 @@ $(function() {
             });
           });
         
-          var $slotRole = $('<div class="slotRole"></div>').append($roleSelect).appendTo($playerItem);
+          var $slotRole = $('<div class="slotRole"></div>').toggleClass('isAdd', isAddControl).append($roleSelect).appendTo($playerItem);
         
           // Add a button to remove a chained role
           if (position > 0 && !isAddControl) {
-            $('<button class="removeChainedRole">×</button>')
+            $('<button type="button" class="removeChainedRole">×</button>')
               .attr('title', 'Remove ' + currentRole)
+              .attr('aria-label', 'Remove ' + currentRole + ' from ' + slotName)
               .on('click', function() {
                 socket.emit('role selection changed', {
                   roleSetIndex: roleSetIndex,
@@ -1262,13 +1371,13 @@ $(function() {
         $roleSetRow.append($playerItem);
       });
       
-      $playerRoles.append($roleSetRow);
+      $playerRoles.append($roleSet);
     });
     
     // Add "Add Role Set" button and checkbox after the last role set row
     var $addRoleSetContainer = $('<div class="addRoleSetContainer"></div>');
     
-    var $addRoleSetButton = $('<button class="addRoleSetButton" id="addRoleSetButton">Add Role Set</button>');
+    var $addRoleSetButton = $('<button type="button" class="addRoleSetButton" id="addRoleSetButton">Add Role Set</button>');
     $addRoleSetButton.on('click', function() {
       // Check if prefill is enabled and there are remaining suggested sets
       var shouldPrefill = prefillSuggested && suggestedRoleSetIndex < suggestedRoleSets.length;
@@ -1311,7 +1420,7 @@ $(function() {
       }
     });
     
-    var $prefillLabel = $('<label for="prefillSuggestedCheckbox">Prefill Suggested</label>');
+    var $prefillLabel = $('<label for="prefillSuggestedCheckbox">Prefill suggested roles</label>');
     var $prefillContainer = $('<span class="prefillSuggestedContainer"></span>');
     
     // Add disabled class if no remaining suggestions
@@ -1324,7 +1433,36 @@ $(function() {
     $addRoleSetContainer.append($prefillContainer);
     
     $playerRoles.append($addRoleSetContainer);
+    updateRoleAssignmentSummary();
   }
+
+  // Describe a role set, e.g. "4 of 5 roles: 3 good, 1 evil"
+  const getRoleSetSummary = (roleSet) => {
+    var slots = connectedUsers.map(function(user) {
+      return [].concat(roleSet[user] || []);
+    }).filter(function(roles) { return roles.length > 0; });
+    var numEvil = slots.filter(function(roles) { return evilRoles.includes(roles[0]); }).length;
+    var summary = slots.length + ' of ' + connectedUsers.length + ' roles';
+    return slots.length === 0 ? summary : summary + ': ' + (slots.length - numEvil) + ' good, ' + numEvil + ' evil';
+  };
+
+  // Show the chosen options in the setup header, so they can be read while it is collapsed
+  const updateRoleAssignmentSummary = () => {
+    var parts = [roleSets.length === 1 ? '1 role set' : roleSets.length + ' role sets'];
+    if ($ladyCheckbox.prop('checked')) {
+      parts.push('Lady of the Lake');
+    }
+    $('#roleAssignmentSummary').text(parts.join(', '));
+  };
+
+  // Show a problem with the roles in the log and next to the button
+  const showRoleAssignmentError = (message) => {
+    log(message, {
+      prepend: false,
+      tone: 'error'
+    });
+    $roleAssignmentError.text(applyRenamesToString(message));
+  };
 
   // Handle Lady of the Lake checkbox - sync with server
   $ladyCheckbox.on('change', function() {
@@ -1335,6 +1473,8 @@ $(function() {
 
   // Handle assign button click
   $assignButton.on('click', () => {
+    $roleAssignmentError.text('');
+    
     // Filter out empty role sets
     var validRoleSets = roleSets.filter(function(roleSet) {
       return Object.keys(roleSet).some(function(user) {
@@ -1343,24 +1483,20 @@ $(function() {
     });
     
     if (validRoleSets.length === 0) {
-      log('Please select at least one role in at least one role set', {
-        prepend: false
-      });
+      showRoleAssignmentError('Please select at least one role in at least one role set');
       return;
     }
     
     // Every player needs a role in each role set that is in use
     var missing = [];
     roleSets.forEach(function(roleSet, index) {
-      var players = connectedUsers.filter(function(user) { return !roleSet[user]; }).join(', ');
-      if (players && validRoleSets.includes(roleSet)) {
-        missing.push(roleSets.length > 1 ? 'role set ' + (index + 1) + ' (' + players + ')' : players);
+      var emptyCount = connectedUsers.filter(function(user) { return !roleSet[user]; }).length;
+      if (emptyCount > 0 && validRoleSets.includes(roleSet)) {
+        missing.push(emptyCount + (roleSets.length > 1 ? ' in role set ' + (index + 1) : ''));
       }
     });
     if (missing.length > 0) {
-      log('Every player needs a role. Still missing: ' + missing.join('; '), {
-        color: '#f44336'
-      });
+      showRoleAssignmentError('Every player needs a role. Roles still to choose: ' + missing.join(', '));
       return;
     }
     
@@ -1372,9 +1508,7 @@ $(function() {
       return goodCount !== evilCount || goodCount > 1;
     });
     if (hasUnpairedLancelot) {
-      log('Good Lancelot and Evil Lancelot must be in the game together, one of each.', {
-        color: '#f44336'
-      });
+      showRoleAssignmentError('Good Lancelot and Evil Lancelot must be in the game together, one of each.');
       return;
     }
     
@@ -1392,9 +1526,7 @@ $(function() {
     });
     
     if (selectedRoles.length === 0) {
-      log('Please select at least one role', {
-        prepend: false
-      });
+      showRoleAssignmentError('Please select at least one role');
       return;
     }
     
@@ -1413,16 +1545,10 @@ $(function() {
     }, 1000); // Small delay to ensure roles are assigned first
   });
 
+  // Show how many players are in the game
   const addParticipantsMessage = (data) => {
-    var message = '';
-    if (data.numUsers === 1) {
-      message += "there's 1 participant";
-    } else {
-      message += "there are " + data.numUsers + " participants";
-    }
-    log(message);
+    $('#playerCount').text(data.numUsers === 1 ? '1 player' : data.numUsers + ' players');
   }
-
 
   // Sets username (no longer handles game actions - those use buttons)
   const setUsername = () => {
@@ -1462,11 +1588,16 @@ $(function() {
     if (options && options.className) {
       $el.addClass(options.className);
     }
+    // tone sets the colour and icon: approve, reject, good, evil, lady, private or error
+    if (options && options.tone) {
+      $el.addClass('tone-' + options.tone);
+    }
     // Apply color if specified in options
     if (options && options.color) {
       $el.css('color', options.color);
     }
     addMessageElement($el, options);
+    return $el;
   }
 
   // Remove the highlight from the most recent team proposal (it stays bold)
@@ -1508,13 +1639,10 @@ $(function() {
         message += ' to use the Lady of the Lake';
       }
       
-      var $waitingMessage = $('<li class="log waiting-status-message"></li>')
-        .text(message)
-        .css('color', '#FFA500'); // Orange color for waiting messages
+      var $waitingMessage = $('<div class="waiting-status-message"></div>')
+        .text(message);
       
-      addMessageElement($waitingMessage, {
-        prepend: false
-      });
+      $gameStatus.append($waitingMessage);
     }
   }
 
@@ -1586,7 +1714,30 @@ $(function() {
     } else {
       $messages.append($el);
     }
+    scrollToLatest();
+  }
+
+  // Keep the newest message in view, also when the log changes size
+  const scrollToLatest = () => {
     $messages[0].scrollTop = $messages[0].scrollHeight;
+  }
+  var isAtLatest = true; // False once the player scrolls up to read older messages
+  var lastScrollTop = 0;
+  $messages.on('scroll', () => {
+    var log = $messages[0];
+    if (log.scrollHeight - log.scrollTop - log.clientHeight < 40) {
+      isAtLatest = true;
+    } else if (log.scrollTop < lastScrollTop) {
+      isAtLatest = false;
+    }
+    lastScrollTop = log.scrollTop;
+  });
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => {
+      if (isAtLatest) {
+        scrollToLatest();
+      }
+    }).observe($messages[0]);
   }
 
   // Prevents input from having injected markup
@@ -1621,16 +1772,30 @@ $(function() {
     });
   }
 
-  // Gets the color of a username through our hash function
-  const getUsernameColor = (username) => {
-    // Compute hash code
+  // Gets a number from a username, always the same for the same name
+  const getUsernameHash = (username) => {
     var hash = 7;
     for (var i = 0; i < username.length; i++) {
        hash = username.charCodeAt(i) + (hash << 5) - hash;
     }
-    // Calculate color
-    var index = Math.abs(hash % COLORS.length);
-    return COLORS[index];
+    return Math.abs(hash);
+  }
+
+  // Gets the color of a username through our hash function. If players at the table would share
+  // a color, the later one in the alphabet takes the next free one, the same in every browser
+  const getUsernameColor = (username) => {
+    var taken = {};
+    var players = connectedUsers.indexOf(username) === -1 ? [username] : connectedUsers.slice().sort();
+    for (var i = 0; i < players.length; i++) {
+      var index = getUsernameHash(players[i]) % COLORS.length;
+      while (taken[index] && i < COLORS.length) {
+        index = (index + 1) % COLORS.length;
+      }
+      if (players[i] === username) {
+        return COLORS[index];
+      }
+      taken[index] = true;
+    }
   }
 
   // Apply personal rename override if it exists
@@ -1648,140 +1813,70 @@ $(function() {
   // Show rename prompt dialog
   const showRenamePrompt = (originalUsername, currentDisplayName) => {
     // Remove any existing rename prompt
-    $('.renamePrompt').remove();
+    $('.renamePromptOverlay').remove();
     
     // Check if there's already a rename for this user
     var hasRename = personalRenames[originalUsername] !== undefined;
     var currentRename = hasRename ? personalRenames[originalUsername] : '';
     
     // Create modal overlay
-    var $overlay = $('<div class="renamePromptOverlay"></div>')
-      .css({
-        position: 'fixed',
-        top: 0,
-        left: 0,
-        width: '100%',
-        height: '100%',
-        backgroundColor: 'rgba(0, 0, 0, 0.5)',
-        zIndex: 10000,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center'
-      });
+    var $overlay = $('<div class="renamePromptOverlay"></div>');
     
     // Create dialog
-    var $dialog = $('<div class="renamePrompt"></div>')
-      .css({
-        backgroundColor: '#fff',
-        padding: '20px',
-        borderRadius: '8px',
-        boxShadow: '0 4px 6px rgba(0, 0, 0, 0.3)',
-        minWidth: '300px',
-        maxWidth: '400px'
-      });
+    var $dialog = $('<div class="renamePrompt" role="dialog" aria-modal="true" aria-labelledby="renameTitle"></div>');
+    
+    // Keep the keyboard focus in the dialog while it is open
+    var $page = $('.pages').prop('inert', true);
+    var closePrompt = function() {
+      $page.prop('inert', false);
+      $overlay.remove();
+      findSeat(originalUsername).focus();
+    };
     
     // Title
-    var $title = $('<h3></h3>')
-      .text('Rename Player')
-      .css({
-        margin: '0 0 15px 0',
-        fontSize: '18px',
-        fontWeight: 'bold'
-      });
+    var $title = $('<h2 class="renameTitle" id="renameTitle"></h2>')
+      .text('Rename Player');
     $dialog.append($title);
     
     // Original name hint
-    var $originalHint = $('<div></div>')
-      .text('Original name: ' + originalUsername)
-      .css({
-        fontSize: '12px',
-        color: '#666',
-        marginBottom: '10px'
-      });
+    var $originalHint = $('<label class="renameHint" for="renameInput"></label>')
+      .text('Original name: ' + originalUsername + '. Only you see the new name.');
     $dialog.append($originalHint);
     
     // Input field
-    var $input = $('<input type="text" class="renameInput">')
+    var $input = $('<input type="text" class="renameInput" id="renameInput">')
       .val(currentDisplayName)
-      .css({
-        width: '100%',
-        padding: '8px',
-        fontSize: '14px',
-        border: '1px solid #ddd',
-        borderRadius: '4px',
-        marginBottom: '15px',
-        boxSizing: 'border-box'
-      })
       .attr('maxlength', '30');
     $dialog.append($input);
     
     // Error message area
-    var $errorMsg = $('<div class="renameError"></div>')
-      .css({
-        color: '#f44336',
-        fontSize: '12px',
-        marginBottom: '10px',
-        minHeight: '16px',
-        display: 'none'
-      });
+    var $errorMsg = $('<div class="renameError" role="alert"></div>').hide();
     $dialog.append($errorMsg);
     
     // Button container
-    var $buttonContainer = $('<div></div>')
-      .css({
-        display: 'flex',
-        gap: '10px',
-        justifyContent: 'flex-end'
-      });
+    var $buttonContainer = $('<div class="renameButtons"></div>');
     
     // Remove button (only if rename exists)
     if (hasRename) {
-      var $removeBtn = $('<button class="renameRemoveBtn">Remove</button>')
-        .css({
-          padding: '8px 16px',
-          fontSize: '14px',
-          backgroundColor: '#f44336',
-          color: '#fff',
-          border: 'none',
-          borderRadius: '4px',
-          cursor: 'pointer'
-        })
+      var $removeBtn = $('<button type="button" class="renameRemoveBtn">Remove</button>')
         .on('click', function() {
           delete personalRenames[originalUsername];
           savePersonalRenames();
           refreshAllUsernameDisplays();
-          $overlay.remove();
+          closePrompt();
         });
       $buttonContainer.append($removeBtn);
     }
     
     // Cancel button
-    var $cancelBtn = $('<button class="renameCancelBtn">Cancel</button>')
-      .css({
-        padding: '8px 16px',
-        fontSize: '14px',
-        backgroundColor: '#ccc',
-        color: '#000',
-        border: 'none',
-        borderRadius: '4px',
-        cursor: 'pointer'
-      })
+    var $cancelBtn = $('<button type="button" class="renameCancelBtn">Cancel</button>')
       .on('click', function() {
-        $overlay.remove();
+        closePrompt();
       });
     $buttonContainer.append($cancelBtn);
     
     // Save button
-    var $saveBtn = $('<button class="renameSaveBtn">Save</button>')
-      .css({
-        padding: '8px 16px',
-        fontSize: '14px',
-        backgroundColor: '#4CAF50',
-        color: '#fff',
-        border: 'none',
-        borderRadius: '4px',
-        cursor: 'pointer'
-      })
+    var $saveBtn = $('<button type="button" class="renameSaveBtn">Save</button>')
       .on('click', function() {
         var newName = $input.val().trim();
         
@@ -1805,7 +1900,7 @@ $(function() {
         
         savePersonalRenames();
         refreshAllUsernameDisplays();
-        $overlay.remove();
+        closePrompt();
       });
     $buttonContainer.append($saveBtn);
     
@@ -1821,16 +1916,21 @@ $(function() {
       if (e.which === 13) { // Enter
         e.preventDefault();
         $saveBtn.click();
-      } else if (e.which === 27) { // Escape
+      }
+    });
+    
+    // Handle Escape anywhere in the dialog
+    $overlay.on('keydown', function(e) {
+      if (e.which === 27) { // Escape
         e.preventDefault();
-        $cancelBtn.click();
+        closePrompt();
       }
     });
     
     // Close on overlay click
     $overlay.on('click', function(e) {
       if ($(e.target).hasClass('renamePromptOverlay')) {
-        $overlay.remove();
+        closePrompt();
       }
     });
   }
@@ -1863,18 +1963,36 @@ $(function() {
     $usernameInput.focus();
   });
 
+  $('#joinButton').on('click', () => {
+    // Pressing Enter on the button has already sent the name
+    if (!username) {
+      setUsername();
+    }
+  });
+
   // Collapse button handler
-  const toggleRoleAssignment = function() {
-    roleAssignmentCollapsed = !roleAssignmentCollapsed;
-    if (roleAssignmentCollapsed) {
-      $roleAssignmentContent.slideUp(200);
-      $collapseButton.text('▶');
+  const setRoleAssignmentCollapsed = function(isCollapsed) {
+    if (isCollapsed === roleAssignmentCollapsed) {
+      return;
+    }
+    roleAssignmentCollapsed = isCollapsed;
+    var $roleAssignment = $('.roleAssignment');
+    $collapseButton.attr('aria-expanded', !isCollapsed);
+    if (isCollapsed) {
+      $roleAssignmentContent.stop(true, true).slideUp(200, function() {
+        // The slim header moves up next to the title once the content is gone
+        $roleAssignment.addClass('collapsed');
+      });
       $collapseButton.attr('title', 'Expand role selection');
     } else {
-      $roleAssignmentContent.slideDown(200);
-      $collapseButton.text('▼');
+      $roleAssignmentContent.stop(true, true).slideDown(200);
+      $roleAssignment.removeClass('collapsed');
       $collapseButton.attr('title', 'Collapse role selection');
     }
+  };
+
+  const toggleRoleAssignment = function() {
+    setRoleAssignmentCollapsed(!roleAssignmentCollapsed);
   };
   
   $collapseButton.on('click', function(e) {
@@ -1899,7 +2017,7 @@ $(function() {
     $('.usernameError').fadeOut();
     // Now that login is confirmed, show the chat page
     $loginPage.fadeOut();
-    $chatPage.css('display', 'flex');
+    $chatPage.css('display', 'grid');
     $loginPage.off('click');
     
     // Display the welcome message
@@ -1962,18 +2080,18 @@ $(function() {
   });
 
   socket.on('disconnect', () => {
-    log('you have been disconnected');
+    log('You have been disconnected', { tone: 'error' });
   });
 
   socket.on('reconnect', () => {
-    log('you have been reconnected');
+    log('You have been reconnected');
     if (username) {
       socket.emit('add user', username);
     }
   });
 
   socket.on('reconnect_error', () => {
-    log('attempt to reconnect has failed');
+    log('The attempt to reconnect has failed', { tone: 'error' });
   });
 
   // Track if we've cleared quest results for this role assignment round
@@ -1988,6 +2106,10 @@ $(function() {
     // Prompts from an unfinished game no longer apply
     isVoting = false;
     isQuestVoting = false;
+    isSelectingTeam = false;
+    selectedTeam = [];
+    isAssassinPhase = false;
+    pendingAssassinGuess = null;
     endFlip();
     hideActionButtons();
     
@@ -2009,14 +2131,23 @@ $(function() {
       addSeparator();
     }
     
-    var $message = $('<li class="log role-assignment-message">Role: ' + cleanInput(data.role) + '</li>');
+    // Start the display of a new game, and make room for the table
+    gameInProgress = true;
+    $chatPage.addClass('inGame');
+    tableNotice = null;
+    proposedTeam = [];
+    setRoleAssignmentCollapsed(true);
+    updateActionButtons();
+    updatePlayerCircle();
+    
+    var $message = $('<li class="log role-assignment-message"></li>').text('Role: ').append($('<strong>').text(data.role));
     addMessageElement($message, {
       prepend: false
     });
     
     // Add reveal information if available
     if (data.reveal !== undefined) {
-      var $revealMessage = $('<li class="log role-assignment-message">Reveal: ' + cleanInput(data.reveal) + '</li>');
+      var $revealMessage = $('<li class="log role-assignment-message"></li>').text('Reveal: ' + applyRenamesToString(data.reveal));
       addMessageElement($revealMessage, {
         prepend: false
       });
@@ -2027,10 +2158,7 @@ $(function() {
   socket.on('role assignment error', (data) => {
     clearTimeout(firstTeamTimer);
     if (data.message) {
-      log(data.message, {
-        prepend: false,
-        color: '#f44336'
-      });
+      showRoleAssignmentError(data.message);
     }
   });
 
@@ -2038,6 +2166,7 @@ $(function() {
   socket.on('user list', (data) => {
     var previousUsers = connectedUsers.slice(); // Copy previous user list
     connectedUsers = data.users || [];
+    addParticipantsMessage({ numUsers: connectedUsers.length });
     
     // Clear open dropdown tracking for users who disconnected
     // This prevents stale state from affecting the UI
@@ -2101,8 +2230,10 @@ $(function() {
       log(data.leader + ' selected team: ', {
         prepend: false,
         boldText: data.team.join(', '),
-        className: 'current-proposal'
+        className: 'proposal current-proposal'
       });
+      proposedTeam = data.team;
+      updatePlayerCircle();
       
       // Reset team selection state if we were selecting
       if (isSelectingTeam && username === connectedUsers[0]) {
@@ -2139,13 +2270,14 @@ $(function() {
         currentQuestIndex = data.questIndex;
       }
       hasUnseparatedVotes = true;
+      proposedTeam = data.team;
+      // The heading goes above the proposal it belongs to. The team is not repeated here:
+      // the proposal shows it, and so does the question above the vote buttons
       log('Mission ' + currentQuestIndex + ' Vote ' + currentVoteTrack, {
-        prepend: false
-      });
-      log('Vote on team: ', {
         prepend: false,
-        boldText: data.team.join(', ')
-      });
+        className: 'logHeading'
+      }).insertBefore($('.messages .current-proposal'));
+      scrollToLatest();
       // Update UI to reflect new vote track
       initializeVoteTrack();
       updatePlayerCircle();
@@ -2178,9 +2310,7 @@ $(function() {
     if (data.quest) {
       var isSwitch = lancelotCards[data.quest] === 'switch';
       log('Lancelot card for quest ' + data.quest + ': ' +
-        (isSwitch ? 'Switch. The two Lancelots have secretly swapped teams.' : 'No Change.'), {
-        color: '#FFA500'
-      });
+        (isSwitch ? 'Switch. The two Lancelots have secretly swapped teams.' : 'No Change.'));
     }
     initializeQuestTokens();
   });
@@ -2188,7 +2318,7 @@ $(function() {
   // Sent only to a Lancelot whose team has changed
   socket.on('lancelot team', (data) => {
     log('You are now on the ' + data.team + ' team.', {
-      color: data.team === 'evil' ? '#f44336' : '#4CAF50'
+      tone: 'private'
     });
   });
 
@@ -2196,8 +2326,8 @@ $(function() {
   socket.on('request flip', (data) => {
     flipTargets = data.targets || [];
     pendingFlipTarget = null;
-    log('You are the Agitator. Until everyone has voted, you can click on a team member in the circle above to secretly flip their vote. You can do this once per game, and you cannot fail quests afterwards.', {
-      color: '#f44336'
+    log('You are the Agitator. Until everyone has voted, you can click on a team member at the table to secretly flip their vote. You can do this once per game, and you cannot fail quests afterwards.', {
+      tone: 'private'
     });
     updatePlayerCircle();
     updateActionButtons();
@@ -2205,7 +2335,7 @@ $(function() {
 
   socket.on('flip accepted', (data) => {
     log('You flipped the vote of ' + data.target + '. You can no longer fail quests.', {
-      color: '#f44336'
+      tone: 'private'
     });
   });
 
@@ -2250,11 +2380,11 @@ $(function() {
       
       log(approveText, {
         prepend: false,
-        color: '#4CAF50'
+        tone: 'approve'
       });
       log(rejectText, {
         prepend: false,
-        color: '#f44336'
+        tone: 'reject'
       });
       
       var resultText = 'Vote result: ';
@@ -2262,7 +2392,8 @@ $(function() {
         resultText += 'APPROVED (' + data.approveCount + ' approve, ' + data.rejectCount + ' reject). Mission ' + currentQuestIndex + ' begins!';
         log(resultText, {
           prepend: false,
-          color: '#4CAF50'
+          className: 'logResult',
+          tone: 'approve'
         });
         
         // Quest voting will be initiated by server, don't proceed here
@@ -2271,8 +2402,12 @@ $(function() {
         resultText += 'REJECTED (' + data.approveCount + ' approve, ' + data.rejectCount + ' reject).';
         log(resultText, {
           prepend: false,
-          color: '#f44336'
+          className: 'logResult',
+          tone: 'reject'
         });
+        
+        proposedTeam = [];
+        updatePlayerCircle();
         
         // Rotate leader
         rotateLeader();
@@ -2316,6 +2451,7 @@ $(function() {
       
       // Store quest result
       questResults[data.questIndex] = questSucceeded ? 'success' : 'fail';
+      proposedTeam = [];
       
       // Store quest mission history
       questMissionHistory[data.questIndex] = {
@@ -2328,14 +2464,15 @@ $(function() {
       // Publish quest results to everyone
       log('Quest ' + data.questIndex + ' results: ' + data.successCount + ' Success, ' + data.failCount + ' Fail', {
         prepend: false,
-        color: questSucceeded ? '#4CAF50' : '#f44336'
+        className: 'logResult',
+        tone: questSucceeded ? 'good' : 'evil'
       });
       
       // Show successful quest count if provided
       if (data.successfulQuests !== undefined) {
         log('Good team has won ' + data.successfulQuests + ' quest(s)', {
           prepend: false,
-          color: '#4CAF50'
+          tone: 'good'
         });
       }
       
@@ -2378,8 +2515,10 @@ $(function() {
     if (data.assassin) {
       log('Good team has won 3 quests! Assassin phase begins. ' + data.assassin + ' is the Assassin.', {
         prepend: false,
-        color: '#f44336'
+        tone: 'evil'
       });
+      tableNotice = { title: 'Assassin’s guess', detail: applyPersonalRename(data.assassin) + ' is choosing' };
+      updatePlayerCircle();
     }
   });
 
@@ -2393,7 +2532,7 @@ $(function() {
     if (data.minionsOfMordred && data.minionsOfMordred.length > 0) {
       log('Minions of Mordred - ' + data.minionsOfMordred.join(', '), {
         prepend: false,
-        color: '#f44336'
+        tone: 'private'
       });
     }
     
@@ -2401,12 +2540,12 @@ $(function() {
     var targetMessage = 'You are the Assassin! You need to kill ' + (data.targetDescription || 'the target') + '.';
     log(targetMessage, {
       prepend: false,
-      color: '#f44336'
+      tone: 'private'
     });
     
-    log('Click on a good team player name in the circle above to make your guess.', {
+    log('Choose a good team player at the table to make your guess.', {
       prepend: false,
-      color: '#f44336'
+      tone: 'private'
     });
     
     if (goodTeamPlayers.length > 0) {
@@ -2426,7 +2565,7 @@ $(function() {
     if (data.message) {
       log(data.message, {
         prepend: false,
-        color: '#f44336'
+        tone: 'private'
       });
     }
     
@@ -2443,7 +2582,7 @@ $(function() {
     if (data.message) {
       log(data.message, {
         prepend: false,
-        color: '#f44336'
+        tone: 'error'
       });
     }
     // Reset guess to allow trying again
@@ -2456,6 +2595,8 @@ $(function() {
   socket.on('lady state', (data) => {
     $ladyCheckbox.prop('checked', data.option);
     ladyHolder = data.holder;
+    ladyChoosing = data.choosing;
+    updateRoleAssignmentSummary();
     
     // Leave the choosing state when the choice is over or no longer ours
     if (isLadyPhase && (!data.choosing || ladyHolder !== username)) {
@@ -2475,9 +2616,9 @@ $(function() {
       pendingLadyTarget = null;
     }
     
-    log('You hold the Lady of the Lake. Click on a player name in the circle above to learn whether they are good or evil.', {
+    log('You hold the Lady of the Lake. Choose a player at the table to learn whether they are good or evil.', {
       prepend: false,
-      color: '#1E88E5'
+      tone: 'private'
     });
     updatePlayerCircle();
     updateActionButtons();
@@ -2487,21 +2628,22 @@ $(function() {
   socket.on('lady result', (data) => {
     log('The Lady of the Lake tells you: ' + data.target + ' is ' + data.loyalty.toUpperCase() + '.', {
       prepend: false,
-      color: data.loyalty === 'good' ? '#4CAF50' : '#f44336'
+      className: 'isLoyalty-' + data.loyalty,
+      tone: 'private'
     });
   });
 
   socket.on('lady choice error', (data) => {
     log(data.message, {
       prepend: false,
-      color: '#f44336'
+      tone: 'error'
     });
   });
 
   socket.on('lady announcement', (data) => {
     log(data.message, {
       prepend: false,
-      color: '#1E88E5'
+      tone: 'lady'
     });
   });
 
@@ -2523,42 +2665,54 @@ $(function() {
     isAssassinPhase = false;
     pendingAssassinGuess = null;
     goodTeamPlayers = [];
-    lancelotCards = {};
     ladyHolder = null;
     isLadyPhase = false;
     pendingLadyTarget = null;
     ladyEligiblePlayers = [];
     hideActionButtons();
     
-    // Clear quest results and reset flag
-    questResults = {};
-    voteHistory = {};
-    questMissionHistory = {};
+    // The final board stays until roles are assigned again, which clears it
     questResultsClearedForNewGame = false;
     voteTrackAtRequest = 1; // Reset vote track at request
     
-    // Re-initialize quest tokens to clear visual styling
+    gameInProgress = false;
+    $chatPage.removeClass('inGame');
+    proposedTeam = [];
+    tableNotice = { title: data.winner === 'good' ? 'Good wins' : 'Evil wins', detail: 'Game over' };
     initializeQuestTokens();
+    updatePlayerCircle();
+    showActionButtons([
+      {
+        text: 'Set Up Next Game',
+        class: 'isPrimary',
+        handler: function() {
+          hideActionButtons();
+          setRoleAssignmentCollapsed(false);
+          $('.board').scrollTop(0);
+          $collapseButton.focus();
+        }
+      }
+    ]);
     
     // Clear waiting status
     $('.waiting-status-message').remove();
     
-    var winnerColor = data.winner === 'good' ? '#4CAF50' : '#f44336';
+    var winnerTone = data.winner === 'good' ? 'good' : 'evil';
     var winnerText = data.winner === 'good' ? 'GOOD TEAM WINS!' : 'EVIL TEAM WINS!';
     
-    log('=== GAME OVER ===', {
+    log('Game over', {
       prepend: false,
-      color: winnerColor
+      className: 'gameOverLabel isWinner-' + winnerTone
     });
     log(winnerText, {
       prepend: false,
-      color: winnerColor
+      className: 'gameOverTitle isWinner-' + winnerTone
     });
     
     if (data.reason) {
       log(data.reason, {
         prepend: false,
-        color: winnerColor
+        className: 'gameOverReason isWinner-' + winnerTone
       });
     }
     
