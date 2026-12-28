@@ -1047,6 +1047,7 @@ io.on('connection', (socket) => {
             });
           }
         } else if (failedQuests >= 3) {
+          resetLady();
           io.emit('game over', {
             winner: 'evil',
             reason: '3 quests failed'
