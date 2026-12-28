@@ -5,13 +5,30 @@ var path = require('path');
 var crypto = require('crypto');
 var server = require('http').createServer(app);
 var io = require('socket.io')(server);
+var execFileSync = require('child_process').execFileSync;
 var port = process.env.PORT || 3000;
+
+// The deployed revision for the corner badge. Railway exposes the commit SHA
+// as an environment variable; fall back to the local checkout in development.
+var commitSha = process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT_SHA || process.env.COMMIT_SHA || '';
+if (!commitSha) {
+  try {
+    commitSha = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: __dirname, encoding: 'utf8' }).trim();
+  } catch (err) {
+    commitSha = '';
+  }
+}
 
 server.listen(port, () => {
   console.log('Server listening at port %d', port);
 });
 
 // Routing
+// Tells the page which revision is running, without rebuilding the static files.
+app.get('/version', function (req, res) {
+  res.set('Cache-Control', 'no-store');
+  res.json({ sha: commitSha ? commitSha.slice(0, 7) : null });
+});
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Chatroom
