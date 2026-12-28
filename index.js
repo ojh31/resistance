@@ -31,6 +31,10 @@ var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: 
 
 var usedFlips = []; // Agitators who have flipped a vote this game
 
+// Lancelot state
+var lancelotDeck = []; // Cards still to be drawn, empty if the Lancelots are not in the game
+var lancelotCards = {}; // Cards drawn so far: {questIndex: 'switch'|'no change'}
+
 // Lady of the Lake state
 var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
 var ladyInPlay = false; // Whether the current game uses it (fixed when roles are assigned)
@@ -40,9 +44,11 @@ var ladyChoicePending = false; // True while the holder has yet to pick a player
 
 // Constants
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
-var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute', 'Agitator'];
-var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
-var UNCHAINABLE_ROLES = ['Servant', 'Minion']; // These mean "no special ability"
+var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute', 'Agitator', 'Evil Lancelot'];
+var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde', 'Good Lancelot'];
+var LANCELOT_ROLES = ['Good Lancelot', 'Evil Lancelot'];
+// Servant and Minion mean "no special ability", and a Lancelot's team can change
+var UNCHAINABLE_ROLES = ['Servant', 'Minion'].concat(LANCELOT_ROLES);
 
 // Function to shuffle array (Fisher-Yates shuffle)
 function shuffleArray(array) {
@@ -79,12 +85,19 @@ function hasRole(username, role) {
   return (roleAssignments[username] || []).includes(role);
 }
 
+// The team a role is on now: the Lancelots swap teams with every switch card
+function isEvilRole(role) {
+  const isSwitched = LANCELOT_ROLES.includes(role) &&
+    Object.values(lancelotCards).filter(function(card) { return card === 'switch'; }).length % 2 === 1;
+  return EVIL_ROLES.includes(role) !== isSwitched;
+}
+
 function isEvilPlayer(username) {
-  return (roleAssignments[username] || []).some(function(role) { return EVIL_ROLES.includes(role); });
+  return (roleAssignments[username] || []).some(isEvilRole);
 }
 
 function isGoodPlayer(username) {
-  return (roleAssignments[username] || []).some(function(role) { return GOOD_ROLES.includes(role); });
+  return (roleAssignments[username] || []).some(function(role) { return !isEvilRole(role); });
 }
 
 function getPlayersWithRole(role) {
@@ -135,11 +148,13 @@ function getRevealInfo(playerUsername) {
       }).join(', '));
     }
   } else {
-    if (isEvilPlayer(playerUsername) && !hasRole(playerUsername, 'Oberon')) {
+    if (isEvilPlayer(playerUsername) && !hasRole(playerUsername, 'Oberon') && !hasRole(playerUsername, 'Evil Lancelot')) {
       // Knows other minions of Mordred. Oberon doesn't know them and they don't know him (reflexive)
       addReveal('Minions of Mordred', otherPlayers.filter(function(username) {
-        return isEvilPlayer(username) && !hasRole(username, 'Oberon');
+        return isEvilPlayer(username) && !hasRole(username, 'Oberon') && !hasRole(username, 'Evil Lancelot');
       }));
+      // They know who Evil Lancelot is, but Evil Lancelot doesn't know them
+      addReveal('Evil Lancelot', getPlayersWithRole('Evil Lancelot'));
     }
     
     if (hasRole(playerUsername, 'Merlin')) {
@@ -248,6 +263,7 @@ function requestTeamSelection() {
   if (players.length === 0) {
     return;
   }
+  drawLancelotCard();
   
   // Calculate required team size (server is single source of truth)
   var numPlayers = players.length;
@@ -397,6 +413,34 @@ function emitToPlayer(username, event, data) {
   }
 }
 
+// Function to set up the Lancelot cards for a new game
+function startLancelotGame(selectedRoles) {
+  const inPlay = selectedRoles.flat().includes('Good Lancelot');
+  lancelotDeck = inPlay ? shuffleArray(['no change', 'no change', 'no change', 'switch', 'switch']) : [];
+  lancelotCards = {};
+}
+
+// Function to draw the Lancelot card for quests 3 to 5, before the first team is proposed.
+// Everyone sees the card, but only the Lancelots learn which team they are on.
+function drawLancelotCard() {
+  const questNumber = countQuests('success') + countQuests('fail') + 1;
+  if (lancelotDeck.length === 0 || questNumber < 3 || questNumber > 5 || lancelotCards[questNumber]) {
+    return;
+  }
+  
+  const card = lancelotDeck.pop();
+  lancelotCards[questNumber] = card;
+  io.emit('lancelot cards', { cards: lancelotCards, quest: questNumber });
+  
+  if (card === 'switch') {
+    LANCELOT_ROLES.forEach(function(role) {
+      getPlayersWithRole(role).forEach(function(username) {
+        emitToPlayer(username, 'lancelot team', { team: isEvilRole(role) ? 'evil' : 'good' });
+      });
+    });
+  }
+}
+
 // Function to emit waiting status updates
 function emitWaitingStatus() {
   // Clear any existing waiting status first
@@ -532,6 +576,9 @@ io.on('connection', (socket) => {
     });
     
     emitLadyState(socket);
+    if (!isGameOver()) {
+      socket.emit('lancelot cards', { cards: lancelotCards });
+    }
   });
 
   // when the client emits 'typing', we broadcast it to others
@@ -716,6 +763,16 @@ io.on('connection', (socket) => {
         return;
       }
       
+      const countRole = function(role) {
+        return selectedRoles.filter(function(roles) { return roles.includes(role); }).length;
+      };
+      if (countRole('Good Lancelot') !== countRole('Evil Lancelot') || countRole('Good Lancelot') > 1) {
+        socket.emit('role assignment error', {
+          message: 'Good Lancelot and Evil Lancelot must be in the game together, one of each.'
+        });
+        return;
+      }
+      
       // Reset game state for new game
       currentQuestIndex = 1;
       currentVoteTrack = 1;
@@ -731,7 +788,9 @@ io.on('connection', (socket) => {
         waitingOn: null
       });
       
+      startLancelotGame(selectedRoles);
       assignRoles(selectedRoles, data.players);
+      io.emit('lancelot cards', { cards: lancelotCards });
       
       // Send updated state to all clients
       io.emit('user list', {

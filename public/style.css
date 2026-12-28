@@ -199,6 +199,28 @@ ul {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
 }
 
+.lancelotCard {
+  position: absolute;
+  bottom: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 18px;
+  padding: 0 4px;
+  background-color: #fff;
+  color: #333;
+  border: 1px solid #333;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.lancelotCard.switch {
+  background-color: #6A1B9A;
+  color: #fff;
+}
+
 .questTokenTooltip {
   position: absolute;
   top: 100%;

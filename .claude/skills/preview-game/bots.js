@@ -5,7 +5,7 @@
 const io = require(require.resolve('socket.io-client', { paths: [process.cwd()] }));
 
 const NAMES = ['Alice', 'Bob', 'Carol', 'Dave', 'Erin', 'Frank', 'Grace', 'Heidi', 'Ivan'];
-const EVIL_ROLES = /Minion|Morgana|Mordred|Oberon|Brute|Assassin|Agitator/;
+const EVIL_ROLES = /Minion|Morgana|Mordred|Oberon|Brute|Assassin|Agitator|Evil Lancelot/;
 const APPROVE_CHANCE = 0.8;
 const EVIL_FAIL_CHANCE = 0.6;
 
@@ -57,6 +57,7 @@ const startBot = name => {
   socket.on('username taken', () => fail(name + ' is already in the game. Are other bots running on port ' + port + '?'));
   socket.on('user list', data => { users = data.users; });
   socket.on('role assigned', data => { isEvil = EVIL_ROLES.test(data.role); });
+  socket.on('lancelot team', data => { isEvil = data.team === 'evil'; });
 
   // Every client asks the server for a team, so this arrives several times: answer once
   socket.on('request team selection', data => {
