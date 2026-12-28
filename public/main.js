@@ -43,10 +43,11 @@ $(function() {
   var availableRoles = [
     'Servant', 'Minion','Merlin', 'Percival', 'Morgana',
     'Mordred', 'Oberon', 'Merlin Pure', 'Tristan', 'Isolde',
-    'Brute', 'Assassin',
+    'Brute', 'Assassin', 'Agitator', 'Good Lancelot', 'Evil Lancelot',
   ];
-  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin'];
-  var unchainableRoles = ['Servant', 'Minion']; // These mean "no special ability"
+  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin', 'Agitator', 'Evil Lancelot'];
+  // Servant and Minion mean "no special ability", and a Lancelot's team can change
+  var unchainableRoles = ['Servant', 'Minion', 'Good Lancelot', 'Evil Lancelot'];
   
   // Role descriptions for tooltips
   var roleDescriptions = {
@@ -61,7 +62,10 @@ $(function() {
     'Tristan': 'Good team. Knows who Isolde is.',
     'Isolde': 'Good team. Knows who Tristan is.',
     'Brute': 'Evil team. Cannot fail quests 4 and 5.',
-    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.'
+    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.',
+    'Agitator': 'Evil team. Once per game, while a quest is being voted on, can secretly flip another team member\'s vote. Cannot fail quests after that, and cannot flip once two quests have failed.',
+    'Good Lancelot': 'Starts on the good team. Before quests 3, 4 and 5 a card is drawn from 3 No Change and 2 Switch. On Switch, the two Lancelots secretly swap teams. Needs Evil Lancelot in the game.',
+    'Evil Lancelot': 'Starts on the evil team. Evil players know him, but he does not know them. Swaps teams with Good Lancelot when a Switch card is drawn. Needs Good Lancelot in the game.'
   };
   var $playerRoles = $('#playerRoles');
   var $assignButton = $('#assignButton');
@@ -104,6 +108,14 @@ $(function() {
   // Quest voting state
   var isQuestVoting = false;
   var pendingQuestVote = null; // Stores the quest vote ('y' or 'n') waiting for confirmation
+  var canFailQuest = true; // False for an Agitator who has flipped a vote
+  
+  // Lancelot cards drawn so far: {questIndex: 'switch'|'no change'}
+  var lancelotCards = {};
+  
+  // Agitator state
+  var flipTargets = []; // Players whose quest vote this player can flip now
+  var pendingFlipTarget = null; // Stores the chosen player waiting for confirmation
   
   // Quest results tracking: {questIndex: 'success'|'fail'}
   var questResults = {};
@@ -205,9 +217,44 @@ $(function() {
     });
   };
 
+  // Stop offering the Agitator's flip
+  const endFlip = () => {
+    flipTargets = [];
+    pendingFlipTarget = null;
+  };
+
   const updateActionButtons = () => {
     // Show buttons based on current game state
     // (hideActionButtons will be called if no buttons should be shown)
+    
+    // Agitator flip confirmation
+    if (pendingFlipTarget !== null) {
+      showActionButtons([
+        {
+          text: 'Flip vote',
+          class: 'isBad',
+          handler: function() {
+            socket.emit('submit flip', {
+              target: pendingFlipTarget
+            });
+            endFlip();
+            updatePlayerCircle();
+            hideActionButtons();
+            updateActionButtons();
+          }
+        },
+        {
+          text: 'Cancel',
+          class: 'isQuiet',
+          handler: function() {
+            pendingFlipTarget = null;
+            updatePlayerCircle();
+            updateActionButtons(); // Show the quest vote or message again
+          }
+        }
+      ], createActionPrompt('Secretly flip the vote of ', pendingFlipTarget));
+      return;
+    }
     
     // Quest vote confirmation
     if (isQuestVoting && pendingQuestVote !== null) {
@@ -226,6 +273,7 @@ $(function() {
             pendingQuestVote = null;
             isQuestVoting = false;
             hideActionButtons();
+            updateActionButtons(); // An Agitator can still flip a vote
           }
         },
         {
@@ -268,7 +316,16 @@ $(function() {
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         }
-      ], createActionPrompt('You are on quest ' + currentQuestIndex + '. Play a card in secret.'));
+      ].slice(0, canFailQuest ? 2 : 1), createActionPrompt('You are on quest ' + currentQuestIndex + '. ' +
+        (!canFailQuest ? 'You have flipped a vote, so you can only Succeed.' :
+          flipTargets.length > 0 ? 'Play a card, or choose a team member at the table to flip their vote.' :
+          'Play a card in secret.')));
+      return;
+    }
+    
+    // Agitator - can choose a player to flip
+    if (flipTargets.length > 0) {
+      showActionMessage('Choose a team member at the table to flip their vote, or wait');
       return;
     }
     
@@ -679,6 +736,21 @@ $(function() {
         }
       }
       
+      // Let an Agitator choose a team member
+      if (flipTargets.indexOf(user) !== -1) {
+        if (pendingFlipTarget === user) {
+          $playerItem.addClass('selected');
+          labels.push('selected');
+        } else {
+          $playerItem.addClass('clickable');
+          $playerItem.on('click', function() {
+            pendingFlipTarget = user;
+            updatePlayerCircle();
+            updateActionButtons();
+          });
+        }
+      }
+      
       // Mark the Lady of the Lake holder
       if (user === ladyHolder) {
         $playerItem.append(createBadge('ladyMarker', '🧜‍♀️', 'Holds the Lady of the Lake'));
@@ -854,6 +926,16 @@ $(function() {
         $questToken.addClass('active').attr('aria-current', 'step');
         var $marker = $('<div class="questTokenMarker"></div>');
         $questToken.append($marker);
+      }
+      
+      // Show the Lancelot card drawn for this quest
+      var lancelotCard = lancelotCards[i];
+      if (lancelotCard) {
+        $('<div class="lancelotCard"></div>')
+          .toggleClass('switch', lancelotCard === 'switch')
+          .text(lancelotCard === 'switch' ? '⇄' : '=')
+          .attr('title', lancelotCard === 'switch' ? 'The Lancelots swapped teams' : 'The Lancelots did not swap teams')
+          .appendTo($questToken);
       }
       
       // Add success/fail styling based on quest results
@@ -1416,6 +1498,18 @@ $(function() {
     });
     if (missing.length > 0) {
       showRoleAssignmentError('Every player needs a role. Still missing: ' + missing.join('; '));
+      return;
+    }
+    
+    // The Lancelots swap teams with each other, so a role set needs one of each or neither
+    var hasUnpairedLancelot = validRoleSets.some(function(roleSet) {
+      var roles = connectedUsers.map(function(user) { return roleSet[user]; }).flat();
+      var goodCount = roles.filter(function(role) { return role === 'Good Lancelot'; }).length;
+      var evilCount = roles.filter(function(role) { return role === 'Evil Lancelot'; }).length;
+      return goodCount !== evilCount || goodCount > 1;
+    });
+    if (hasUnpairedLancelot) {
+      showRoleAssignmentError('Good Lancelot and Evil Lancelot must be in the game together, one of each.');
       return;
     }
     
@@ -2010,6 +2104,15 @@ $(function() {
     $('.messages .role-assignment-message').remove();
     // The last proposal belongs to the previous game
     clearProposalHighlight();
+    // Prompts from an unfinished game no longer apply
+    isVoting = false;
+    isQuestVoting = false;
+    isSelectingTeam = false;
+    selectedTeam = [];
+    isAssassinPhase = false;
+    pendingAssassinGuess = null;
+    endFlip();
+    hideActionButtons();
     
     // Clear quest results when roles are assigned (new game starting)
     // Only clear once per role assignment round
@@ -2191,13 +2294,50 @@ $(function() {
         if (data.team.indexOf(username) !== -1) {
           isQuestVoting = true;
           pendingQuestVote = null; // Reset any pending quest vote
-          log('You were selected for quest ' + data.questIndex + '. Succeed or Fail?', {
+          canFailQuest = data.canFail !== false;
+          log('You were selected for quest ' + data.questIndex + '. ' +
+            (canFailQuest ? 'Succeed or Fail?' : 'You have flipped a vote, so you can only Succeed.'), {
             prepend: false
           });
           // Show action buttons
           updateActionButtons();
         }
     }
+  });
+
+  // Handle the public Lancelot cards
+  socket.on('lancelot cards', (data) => {
+    lancelotCards = data.cards || {};
+    if (data.quest) {
+      var isSwitch = lancelotCards[data.quest] === 'switch';
+      log('Lancelot card for quest ' + data.quest + ': ' +
+        (isSwitch ? 'Switch. The two Lancelots have secretly swapped teams.' : 'No Change.'));
+    }
+    initializeQuestTokens();
+  });
+
+  // Sent only to a Lancelot whose team has changed
+  socket.on('lancelot team', (data) => {
+    log('You are now on the ' + data.team + ' team.', {
+      tone: 'private'
+    });
+  });
+
+  // Handle the offer to flip a quest vote, sent only to an Agitator
+  socket.on('request flip', (data) => {
+    flipTargets = data.targets || [];
+    pendingFlipTarget = null;
+    log('You are the Agitator. Until everyone has voted, you can click on a team member at the table to secretly flip their vote. You can do this once per game, and you cannot fail quests afterwards.', {
+      tone: 'private'
+    });
+    updatePlayerCircle();
+    updateActionButtons();
+  });
+
+  socket.on('flip accepted', (data) => {
+    log('You flipped the vote of ' + data.target + '. You can no longer fail quests.', {
+      tone: 'private'
+    });
   });
 
   // Handle vote result
@@ -2298,6 +2438,7 @@ $(function() {
       // Reset quest voting state
       isQuestVoting = false;
       pendingQuestVote = null;
+      endFlip();
       hideActionButtons();
       
       // Update vote track from server (should be reset to 1)
@@ -2519,6 +2660,7 @@ $(function() {
     pendingVote = null;
     isQuestVoting = false;
     pendingQuestVote = null;
+    endFlip();
     isSelectingTeam = false;
     selectedTeam = [];
     isAssassinPhase = false;

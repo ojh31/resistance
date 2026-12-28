@@ -22,12 +22,18 @@ var roleAssignments = {}; // Object to track actual role assignments: {username:
 
 // Voting state
 var currentVote = null; // {team: [...], leader: '...', votes: {username: 'y'|'n'}, questIndex: number}
-var currentQuestVote = null; // {questIndex: number, team: [...], votes: {username: 'y'|'n'}}
+var currentQuestVote = null; // {questIndex: number, team: [...], votes: {username: 'y'|'n'}, flips: [username, ...]}
 var currentQuestIndex = 1; // Track current quest index
 var currentVoteTrack = 1; // Track current vote track (1-5)
 var questResults = {}; // Track quest results: {questIndex: 'success'|'fail'}
 var assassinPhase = false; // Track if assassin phase is active
 var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: [...], description: '...', needsBoth: boolean, guessedTargets: []}
+
+var usedFlips = []; // Agitators who have flipped a vote this game
+
+// Lancelot state
+var lancelotDeck = []; // Cards still to be drawn, empty if the Lancelots are not in the game
+var lancelotCards = {}; // Cards drawn so far: {questIndex: 'switch'|'no change'}
 
 // Lady of the Lake state
 var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
@@ -38,9 +44,11 @@ var ladyChoicePending = false; // True while the holder has yet to pick a player
 
 // Constants
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
-var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute'];
-var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
-var UNCHAINABLE_ROLES = ['Servant', 'Minion']; // These mean "no special ability"
+var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute', 'Agitator', 'Evil Lancelot'];
+var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde', 'Good Lancelot'];
+var LANCELOT_ROLES = ['Good Lancelot', 'Evil Lancelot'];
+// Servant and Minion mean "no special ability", and a Lancelot's team can change
+var UNCHAINABLE_ROLES = ['Servant', 'Minion'].concat(LANCELOT_ROLES);
 
 // Function to shuffle array (Fisher-Yates shuffle)
 function shuffleArray(array) {
@@ -77,12 +85,19 @@ function hasRole(username, role) {
   return (roleAssignments[username] || []).includes(role);
 }
 
+// The team a role is on now: the Lancelots swap teams with every switch card
+function isEvilRole(role) {
+  const isSwitched = LANCELOT_ROLES.includes(role) &&
+    Object.values(lancelotCards).filter(function(card) { return card === 'switch'; }).length % 2 === 1;
+  return EVIL_ROLES.includes(role) !== isSwitched;
+}
+
 function isEvilPlayer(username) {
-  return (roleAssignments[username] || []).some(function(role) { return EVIL_ROLES.includes(role); });
+  return (roleAssignments[username] || []).some(isEvilRole);
 }
 
 function isGoodPlayer(username) {
-  return (roleAssignments[username] || []).some(function(role) { return GOOD_ROLES.includes(role); });
+  return (roleAssignments[username] || []).some(function(role) { return !isEvilRole(role); });
 }
 
 function getPlayersWithRole(role) {
@@ -133,11 +148,13 @@ function getRevealInfo(playerUsername) {
       }).join(', '));
     }
   } else {
-    if (isEvilPlayer(playerUsername) && !hasRole(playerUsername, 'Oberon')) {
+    if (isEvilPlayer(playerUsername) && !hasRole(playerUsername, 'Oberon') && !hasRole(playerUsername, 'Evil Lancelot')) {
       // Knows other minions of Mordred. Oberon doesn't know them and they don't know him (reflexive)
       addReveal('Minions of Mordred', otherPlayers.filter(function(username) {
-        return isEvilPlayer(username) && !hasRole(username, 'Oberon');
+        return isEvilPlayer(username) && !hasRole(username, 'Oberon') && !hasRole(username, 'Evil Lancelot');
       }));
+      // They know who Evil Lancelot is, but Evil Lancelot doesn't know them
+      addReveal('Evil Lancelot', getPlayersWithRole('Evil Lancelot'));
     }
     
     if (hasRole(playerUsername, 'Merlin')) {
@@ -246,6 +263,7 @@ function requestTeamSelection() {
   if (players.length === 0) {
     return;
   }
+  drawLancelotCard();
   
   // Calculate required team size (server is single source of truth)
   var numPlayers = players.length;
@@ -365,6 +383,61 @@ function handleLadyDeparture(username) {
     requestTeamSelection();
   } else {
     emitLadyState(io);
+  }
+}
+
+// Function to ask a team member for their quest vote
+function requestQuestVote(username) {
+  emitToPlayer(username, 'request quest vote', {
+    questIndex: currentQuestVote.questIndex,
+    team: currentQuestVote.team,
+    canFail: !usedFlips.includes(username)
+  });
+}
+
+// Function to get the players whose quest vote an Agitator can flip now: other team members,
+// once per game, and never for the fail that would win the game
+function getFlipTargets(username) {
+  if (!currentQuestVote || !hasRole(username, 'Agitator') || usedFlips.includes(username) ||
+      countQuests('fail') >= 2) {
+    return [];
+  }
+  return currentQuestVote.team.filter(function(member) { return member !== username; });
+}
+
+function emitToPlayer(username, event, data) {
+  const player = players.find(function(p) { return p.username === username; });
+  const playerSocket = player && io.sockets.connected[player.socketId];
+  if (playerSocket) {
+    playerSocket.emit(event, data);
+  }
+}
+
+// Function to set up the Lancelot cards for a new game
+function startLancelotGame(selectedRoles) {
+  const inPlay = selectedRoles.flat().includes('Good Lancelot');
+  lancelotDeck = inPlay ? shuffleArray(['no change', 'no change', 'no change', 'switch', 'switch']) : [];
+  lancelotCards = {};
+}
+
+// Function to draw the Lancelot card for quests 3 to 5, before the first team is proposed.
+// Everyone sees the card, but only the Lancelots learn which team they are on.
+function drawLancelotCard() {
+  const questNumber = countQuests('success') + countQuests('fail') + 1;
+  if (lancelotDeck.length === 0 || questNumber < 3 || questNumber > 5 || lancelotCards[questNumber]) {
+    return;
+  }
+  
+  const card = lancelotDeck.pop();
+  lancelotCards[questNumber] = card;
+  io.emit('lancelot cards', { cards: lancelotCards, quest: questNumber });
+  
+  if (card === 'switch') {
+    LANCELOT_ROLES.forEach(function(role) {
+      getPlayersWithRole(role).forEach(function(username) {
+        emitToPlayer(username, 'lancelot team', { team: isEvilRole(role) ? 'evil' : 'good' });
+      });
+    });
   }
 }
 
@@ -503,6 +576,9 @@ io.on('connection', (socket) => {
     });
     
     emitLadyState(socket);
+    if (!isGameOver()) {
+      socket.emit('lancelot cards', { cards: lancelotCards });
+    }
   });
 
   // when the client emits 'typing', we broadcast it to others
@@ -687,10 +763,23 @@ io.on('connection', (socket) => {
         return;
       }
       
+      const countRole = function(role) {
+        return selectedRoles.filter(function(roles) { return roles.includes(role); }).length;
+      };
+      if (countRole('Good Lancelot') !== countRole('Evil Lancelot') || countRole('Good Lancelot') > 1) {
+        socket.emit('role assignment error', {
+          message: 'Good Lancelot and Evil Lancelot must be in the game together, one of each.'
+        });
+        return;
+      }
+      
       // Reset game state for new game
       currentQuestIndex = 1;
       currentVoteTrack = 1;
       questResults = {};
+      currentVote = null;
+      currentQuestVote = null;
+      usedFlips = [];
       assassinPhase = false;
       globalAssassinInfo = null;
       
@@ -699,7 +788,9 @@ io.on('connection', (socket) => {
         waitingOn: null
       });
       
+      startLancelotGame(selectedRoles);
       assignRoles(selectedRoles, data.players);
+      io.emit('lancelot cards', { cards: lancelotCards });
       
       // Send updated state to all clients
       io.emit('user list', {
@@ -719,8 +810,8 @@ io.on('connection', (socket) => {
 
   // Handle team selection confirmation
   socket.on('confirm team', (data) => {
-    // The Lady of the Lake is used before a team is proposed
-    if (ladyChoicePending) {
+    // The Lady of the Lake is used before a team is proposed, and one proposal is handled at a time
+    if (ladyChoicePending || currentVote || currentQuestVote) {
       return;
     }
     
@@ -845,20 +936,18 @@ io.on('connection', (socket) => {
           currentQuestVote = {
             questIndex: currentVote.questIndex,
             team: currentVote.team,
-            votes: {}
+            votes: {},
+            flips: []
           };
           
           // Request quest votes from team members only
-          currentVote.team.forEach(function(teamMember) {
-            var teamPlayer = players.find(function(p) { return p.username === teamMember; });
-            if (teamPlayer) {
-              var teamPlayerSocket = io.sockets.connected[teamPlayer.socketId];
-              if (teamPlayerSocket) {
-                teamPlayerSocket.emit('request quest vote', {
-                  questIndex: currentVote.questIndex,
-                  team: currentVote.team
-                });
-              }
+          currentQuestVote.team.forEach(requestQuestVote);
+          
+          // Offer the flip to Agitators only, so that nobody else learns of it
+          getPlayersWithRole('Agitator').forEach(function(username) {
+            const targets = getFlipTargets(username);
+            if (targets.length > 0) {
+              emitToPlayer(username, 'request flip', { targets: targets });
             }
           });
           
@@ -896,6 +985,12 @@ io.on('connection', (socket) => {
         return;
       }
       
+      // An Agitator who has flipped a vote can no longer fail quests
+      if (data.vote === 'n' && usedFlips.includes(socket.username)) {
+        requestQuestVote(socket.username);
+        return;
+      }
+      
       // Record the vote
       currentQuestVote.votes[socket.username] = data.vote;
       
@@ -916,7 +1011,9 @@ io.on('connection', (socket) => {
         var failCount = 0;
         
         Object.keys(currentQuestVote.votes).forEach(function(username) {
-          if (currentQuestVote.votes[username] === 'y') {
+          // Two Agitators flipping the same vote cancel out
+          const flipCount = currentQuestVote.flips.filter(function(target) { return target === username; }).length;
+          if ((currentQuestVote.votes[username] === 'y') === (flipCount % 2 === 0)) {
             successCount++;
           } else {
             failCount++;
@@ -1077,14 +1174,31 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Handle an Agitator flipping a team member's quest vote
+  socket.on('submit flip', (data) => {
+    const target = data && data.target;
+    if (!getFlipTargets(socket.username).includes(target)) {
+      return;
+    }
+    
+    currentQuestVote.flips.push(target);
+    usedFlips.push(socket.username);
+    socket.emit('flip accepted', { target: target });
+    
+    // They can no longer fail, so ask again if their own vote is still to come
+    if (currentQuestVote.team.includes(socket.username) && !currentQuestVote.votes[socket.username]) {
+      requestQuestVote(socket.username);
+    }
+  });
+
   // Handle request to start team selection for a quest
   socket.on('start team selection', (data) => {
     // Don't allow team selection during assassin phase or a Lady of the Lake choice
     if (assassinPhase || ladyChoicePending) {
       return;
     }
-    // Clients request this on a timer, so it can arrive after the game has ended
-    if (isGameOver()) {
+    // Clients request this on a timer, so it can arrive after the game has ended or voting has begun
+    if (isGameOver() || currentVote || currentQuestVote) {
       return;
     }
     
