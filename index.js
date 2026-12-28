@@ -29,6 +29,13 @@ var questResults = {}; // Track quest results: {questIndex: 'success'|'fail'}
 var assassinPhase = false; // Track if assassin phase is active
 var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: [...], description: '...', needsBoth: boolean, guessedTargets: []}
 
+// Lady of the Lake state
+var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
+var ladyInPlay = false; // Whether the current game uses it (fixed when roles are assigned)
+var ladyHolder = null; // Username of the current holder
+var ladyPastHolders = []; // Everyone who has held it this game, including the current holder
+var ladyChoicePending = false; // True while the holder has yet to pick a player
+
 // Constants
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
 var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute'];
@@ -234,12 +241,148 @@ function getQuestSize(questIndex, numPlayers) {
   return questSize[key] || 0;
 }
 
+// Function to ask the leader to propose a team for the current quest
+function requestTeamSelection() {
+  if (players.length === 0) {
+    return;
+  }
+  
+  // Calculate required team size (server is single source of truth)
+  var numPlayers = players.length;
+  if (numPlayers < 5) numPlayers = 5;
+  if (numPlayers > 10) numPlayers = 10;
+  var requiredTeamSize = getQuestSize(currentQuestIndex, numPlayers);
+  
+  var leader = players[0];
+  var leaderSocket = io.sockets.connected[leader.socketId];
+  if (leaderSocket) {
+    leaderSocket.emit('request team selection', {
+      questIndex: currentQuestIndex,
+      requiredTeamSize: requiredTeamSize
+    });
+  }
+  
+  // Emit waiting status for team selection
+  emitWaitingStatus();
+}
+
+// Function to send the public Lady of the Lake state to a socket, or to everyone with io
+function emitLadyState(target) {
+  target.emit('lady state', {
+    option: ladyOption,
+    holder: ladyHolder,
+    choosing: ladyChoicePending
+  });
+}
+
+function announceLady(message) {
+  io.emit('lady announcement', { message: message });
+}
+
+function resetLady() {
+  ladyInPlay = false;
+  ladyHolder = null;
+  ladyPastHolders = [];
+  ladyChoicePending = false;
+  emitLadyState(io);
+}
+
+function giveLadyTo(username) {
+  ladyHolder = username;
+  ladyPastHolders.push(username);
+}
+
+// Players the Lady can be used on or passed to: in the game and never held it
+function getLadyTargets() {
+  return getUserList().filter(function(username) {
+    return roleAssignments[username] && ladyPastHolders.indexOf(username) === -1;
+  });
+}
+
+// Function to set up the Lady for a new game, if the option is on
+function startLadyGame() {
+  resetLady();
+  if (!ladyOption || players.length === 0) {
+    return;
+  }
+  ladyInPlay = true;
+  // The leader is first and the array is in seat order, so the last player is on the leader's right
+  giveLadyTo(players[players.length - 1].username);
+  emitLadyState(io);
+  announceLady(ladyHolder + ' holds the Lady of the Lake.');
+}
+
+function requestLadyChoice() {
+  emitLadyState(io);
+  var holder = players.find(function(p) { return p.username === ladyHolder; });
+  var holderSocket = holder && io.sockets.connected[holder.socketId];
+  if (holderSocket) {
+    holderSocket.emit('request lady choice', {
+      eligiblePlayers: getLadyTargets()
+    });
+  }
+}
+
+// Function to start the Lady choice if the quest that is about to begin has one
+function startLadyChoice() {
+  if (!ladyHolder || currentQuestIndex < 3 || currentQuestIndex > 5) {
+    return;
+  }
+  if (getLadyTargets().length === 0) {
+    announceLady('There is nobody left to use the Lady of the Lake on.');
+    return;
+  }
+  ladyChoicePending = true;
+  currentVote = null; // A stray team vote must not run alongside the choice
+  requestLadyChoice();
+}
+
+// Function to keep the Lady going when a player leaves (call after they are removed)
+function handleLadyDeparture(username) {
+  if (!ladyHolder) {
+    return;
+  }
+  
+  if (username === ladyHolder) {
+    var heirs = getLadyTargets();
+    if (heirs.length > 0) {
+      giveLadyTo(heirs[heirs.length - 1]);
+      announceLady(username + ' left, so the Lady of the Lake passes to ' + ladyHolder + '.');
+    } else {
+      ladyHolder = null;
+      announceLady(username + ' left and nobody can take the Lady of the Lake.');
+    }
+  }
+  
+  if (ladyChoicePending && ladyHolder && getLadyTargets().length > 0) {
+    // Ask again: the holder or the list of eligible players may have changed
+    requestLadyChoice();
+    emitWaitingStatus();
+  } else if (ladyChoicePending) {
+    ladyChoicePending = false;
+    emitLadyState(io);
+    announceLady('There is nobody left to use the Lady of the Lake on.');
+    requestTeamSelection();
+  } else {
+    emitLadyState(io);
+  }
+}
+
 // Function to emit waiting status updates
 function emitWaitingStatus() {
   // Clear any existing waiting status first
   io.emit('waiting status', {
     waitingOn: null
   });
+  
+  // Check for the Lady of the Lake, which comes before team selection
+  if (ladyChoicePending) {
+    io.emit('waiting status', {
+      waitingOn: [ladyHolder],
+      context: 'lady of the lake'
+    });
+    return;
+  }
   
   // Check for team selection (leader needs to propose team)
   if (players.length > 0 && !currentVote && !currentQuestVote && !assassinPhase && !isGameOver()) {
@@ -358,6 +501,8 @@ io.on('connection', (socket) => {
     io.emit('role sets updated', {
       roleSets: roleSets
     });
+    
+    emitLadyState(socket);
   });
 
   // when the client emits 'typing', we broadcast it to others
@@ -411,6 +556,8 @@ io.on('connection', (socket) => {
       io.emit('role sets updated', {
         roleSets: roleSets
       });
+      
+      handleLadyDeparture(socket.username);
     }
   });
 
@@ -511,6 +658,14 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Handle the Lady of the Lake checkbox (applies from the next role assignment)
+  socket.on('lady option changed', (data) => {
+    if (data && typeof data.enabled === 'boolean') {
+      ladyOption = data.enabled;
+      emitLadyState(io);
+    }
+  });
+
   // Handle role assignment request
   socket.on('assign roles', (data) => {
     if (data.selectedRoles && Array.isArray(data.selectedRoles) && 
@@ -543,6 +698,8 @@ io.on('connection', (socket) => {
         questIndex: currentQuestIndex
       });
       
+      startLadyGame();
+      
       // Emit waiting status for team selection (after a small delay to ensure roles are assigned)
       setTimeout(function() {
         emitWaitingStatus();
@@ -552,6 +709,11 @@ io.on('connection', (socket) => {
 
   // Handle team selection confirmation
   socket.on('confirm team', (data) => {
+    // The Lady of the Lake is used before a team is proposed
+    if (ladyChoicePending) {
+      return;
+    }
+    
     if (data.team && Array.isArray(data.team)) {
       // Validate team size
       var numPlayers = players.length;
@@ -655,6 +817,7 @@ io.on('connection', (socket) => {
         
         // Check if vote track reached 5 - evil team wins
         if (currentVoteTrack > 5 && !approved) {
+          resetLady();
           io.emit('game over', {
             winner: 'evil',
             reason: 'Vote track reached 5. Spies win!'
@@ -869,6 +1032,7 @@ io.on('connection', (socket) => {
               }
             } else {
               // No evil players in game (shouldn't happen, but handle it)
+              resetLady();
               io.emit('game over', {
                 winner: 'good',
                 reason: 'Good team won 3 quests'
@@ -876,12 +1040,14 @@ io.on('connection', (socket) => {
             }
           } else {
             // No Merlin/Merlin Pure/Tristan-Isolde, good team wins immediately
+            resetLady();
             io.emit('game over', {
               winner: 'good',
               reason: 'Good team won 3 quests'
             });
           }
         } else if (failedQuests >= 3) {
+          resetLady();
           io.emit('game over', {
             winner: 'evil',
             reason: '3 quests failed'
@@ -889,6 +1055,7 @@ io.on('connection', (socket) => {
         } else {
           // Increment quest index for next quest
           currentQuestIndex++;
+          startLadyChoice();
         }
         
         // Clear quest vote
@@ -902,8 +1069,8 @@ io.on('connection', (socket) => {
 
   // Handle request to start team selection for a quest
   socket.on('start team selection', (data) => {
-    // Don't allow team selection during assassin phase
-    if (assassinPhase) {
+    // Don't allow team selection during assassin phase or a Lady of the Lake choice
+    if (assassinPhase || ladyChoicePending) {
       return;
     }
     // Clients request this on a timer, so it can arrive after the game has ended
@@ -912,29 +1079,42 @@ io.on('connection', (socket) => {
     }
     
     if (data.questIndex && players.length > 0) {
-      // Update current quest index if provided
-      if (data.questIndex) {
+      // Update current quest index if provided. With the Lady in play the server's own
+      // index stands, so that a client cannot jump past a quest where she is used.
+      if (!ladyInPlay) {
         currentQuestIndex = data.questIndex;
       }
       
-      // Calculate required team size (server is single source of truth)
-      var numPlayers = players.length;
-      if (numPlayers < 5) numPlayers = 5;
-      if (numPlayers > 10) numPlayers = 10;
-      var requiredTeamSize = getQuestSize(currentQuestIndex, numPlayers);
-      
-      var leader = players[0];
-      var leaderSocket = io.sockets.connected[leader.socketId];
-      if (leaderSocket) {
-        leaderSocket.emit('request team selection', {
-          questIndex: currentQuestIndex,
-          requiredTeamSize: requiredTeamSize
-        });
-      }
-      
-      // Emit waiting status for team selection
-      emitWaitingStatus();
+      requestTeamSelection();
     }
+  });
+
+  // Handle the Lady of the Lake holder's choice
+  socket.on('submit lady choice', (data) => {
+    if (!ladyChoicePending || socket.username !== ladyHolder) {
+      return;
+    }
+    
+    var target = data && data.target;
+    if (getLadyTargets().indexOf(target) === -1) {
+      socket.emit('lady choice error', {
+        message: 'You cannot use the Lady of the Lake on that player.'
+      });
+      requestLadyChoice();
+      return;
+    }
+    
+    // Only the holder learns the loyalty
+    socket.emit('lady result', {
+      target: target,
+      loyalty: isEvilPlayer(target) ? 'evil' : 'good'
+    });
+    
+    ladyChoicePending = false;
+    giveLadyTo(target);
+    emitLadyState(io);
+    announceLady(socket.username + ' used the Lady of the Lake on ' + target + ', who now holds it.');
+    requestTeamSelection();
   });
 
   // Handle assassin guess submission
@@ -988,6 +1168,7 @@ io.on('connection', (socket) => {
             });
             
             var reason = 'Assassin correctly identified both ' + assassinInfo.description + ': ' + assassinInfo.guessedTargets.join(' and ');
+            resetLady();
             io.emit('game over', {
               winner: 'evil',
               reason: reason,
@@ -1022,6 +1203,7 @@ io.on('connection', (socket) => {
           var actualTargets = assassinInfo.targets.map(function(target) {
             return target + ' (' + getRoleText(target) + ')';
           }).join(' and ');
+          resetLady();
           io.emit('game over', {
             winner: 'good',
             reason: 'Assassin incorrectly guessed ' + guessedPlayer + '. The targets were: ' + actualTargets,
@@ -1043,6 +1225,7 @@ io.on('connection', (socket) => {
           });
           
           var reason = 'Assassin correctly identified ' + assassinInfo.description + ': ' + guessedPlayer;
+          resetLady();
           io.emit('game over', {
             winner: 'evil',
             reason: reason,
@@ -1063,6 +1246,7 @@ io.on('connection', (socket) => {
           var actualTargets = assassinInfo.targets.map(function(target) {
             return target + ' (' + getRoleText(target) + ')';
           }).join(', ');
+          resetLady();
           io.emit('game over', {
             winner: 'good',
             reason: 'Assassin incorrectly guessed ' + guessedPlayer + '. The target was: ' + actualTargets,

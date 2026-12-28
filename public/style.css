@@ -376,6 +376,23 @@ ul {
   filter: contrast(1.2);
 }
 
+.ladyMarker {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background-color: #1565C0;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+  font-size: 21px;
+  pointer-events: none;
+  transform: translateX(-50%);
+  z-index: 10;
+}
+
 /* Role Assignment */
 
 .roleAssignment {
@@ -592,6 +609,21 @@ ul {
 .prefillSuggestedContainer.disabled label {
   cursor: not-allowed;
   color: #999;
+}
+
+.ladyOption {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 90%;
+  margin-bottom: 10px;
+}
+
+.ladyOption input,
+.ladyOption label {
+  cursor: pointer;
+  user-select: none;
 }
 
 /* Font */
