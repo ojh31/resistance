@@ -611,8 +611,9 @@ $(function() {
         $playerItem.attr('title', 'Holds the Lady of the Lake');
         var $lady = $('<div class="ladyMarker"><span class="ladyIcon">🧜‍♀️</span>Lady</div>')
           .css({
-            left: (x + 38) + 'px', // Top right corner of the player item
-            top: (y - 8) + 'px'
+            left: (x + 30) + 'px', // Center of the player item
+            // Over the top edge, or the bottom edge if the leader's crown is at the top
+            top: (index === 0 ? y + 46 : y - 12) + 'px'
           });
         $circle.append($lady);
       }

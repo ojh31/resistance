@@ -380,8 +380,8 @@ ul {
   position: absolute;
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 1px 8px 1px 4px;
+  gap: 5px;
+  padding: 1px 8px 1px 5px;
   border: 2px solid #fff;
   border-radius: 14px;
   background-color: #1565C0;
@@ -390,6 +390,7 @@ ul {
   font-size: 12px;
   font-weight: 700;
   pointer-events: none;
+  transform: translateX(-50%);
   z-index: 10;
 }
 
