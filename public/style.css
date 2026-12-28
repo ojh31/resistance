@@ -644,6 +644,26 @@ ul {
   font-weight: bold;
 }
 
+.log strong {
+  font-weight: 700;
+}
+
+.log.current-proposal {
+  background-color: #FFF8DC;
+  border: 2px solid #FFD700;
+  border-radius: 6px;
+  color: #333;
+  margin: 5px auto;
+  padding: 4px 12px;
+  width: fit-content;
+}
+
+/* Negative side margins cancel the .messages padding */
+.logSeparator {
+  border-top: 1px solid gray;
+  margin: 12px -20px;
+}
+
 /* Messages */
 
 .chatArea {

@@ -1341,11 +1341,32 @@ $(function() {
     // Apply personal renames to the message string
     var processedMessage = applyRenamesToString(message);
     var $el = $('<li>').addClass('log').text(processedMessage);
+    // Append text in bold if specified in options
+    if (options && options.boldText) {
+      $el.append($('<strong>').text(applyRenamesToString(options.boldText)));
+    }
+    if (options && options.className) {
+      $el.addClass(options.className);
+    }
     // Apply color if specified in options
     if (options && options.color) {
       $el.css('color', options.color);
     }
     addMessageElement($el, options);
+  }
+
+  // Remove the highlight from the most recent team proposal (it stays bold)
+  const clearProposalHighlight = () => {
+    $('.messages .current-proposal').removeClass('current-proposal');
+  }
+
+  // Whether votes have been logged since the last separator
+  var hasUnseparatedVotes = false;
+
+  // Draw a full-width line in the message list
+  const addSeparator = () => {
+    addMessageElement($('<li class="logSeparator"></li>'));
+    hasUnseparatedVotes = false;
   }
 
   // Update waiting status message
@@ -1848,6 +1869,8 @@ $(function() {
   socket.on('role assigned', (data) => {
     // Remove previous role assignment messages for this player
     $('.messages .role-assignment-message').remove();
+    // The last proposal belongs to the previous game
+    clearProposalHighlight();
     
     // Clear quest results when roles are assigned (new game starting)
     // Only clear once per role assignment round
@@ -1859,6 +1882,12 @@ $(function() {
       voteTrackAtRequest = 1; // Reset vote track at request for new game
       // Re-initialize quest tokens to clear visual styling
       initializeQuestTokens();
+    }
+    
+    // Separate this game from the previous one. Re-assigning roles before any
+    // vote, or right after a mission's separator, does not add another line.
+    if (hasUnseparatedVotes) {
+      addSeparator();
     }
     
     var $message = $('<li class="log role-assignment-message">Role: ' + cleanInput(data.role) + '</li>');
@@ -1947,8 +1976,12 @@ $(function() {
   // Handle team selected confirmation
   socket.on('team selected', (data) => {
     if (data.leader && data.team) {
-      log(data.leader + ' selected team: ' + data.team.join(', '), {
-        prepend: false
+      // Only the most recent proposal is highlighted
+      clearProposalHighlight();
+      log(data.leader + ' selected team: ', {
+        prepend: false,
+        boldText: data.team.join(', '),
+        className: 'current-proposal'
       });
       
       // Reset team selection state if we were selecting
@@ -1985,11 +2018,13 @@ $(function() {
       if (data.questIndex !== undefined) {
         currentQuestIndex = data.questIndex;
       }
+      hasUnseparatedVotes = true;
       log('Mission ' + currentQuestIndex + ' Vote ' + currentVoteTrack, {
         prepend: false
       });
-      log('Vote on team: ' + data.team.join(', '), {
-        prepend: false
+      log('Vote on team: ', {
+        prepend: false,
+        boldText: data.team.join(', ')
       });
       // Update UI to reflect new vote track
       initializeVoteTrack();
@@ -2155,11 +2190,15 @@ $(function() {
       // Update player circle to reflect new vote track
       updatePlayerCircle();
       
-      // If good team has won 3 quests, assassin phase will be triggered by server
-      // Don't proceed to next quest in that case
-      if (data.successfulQuests !== undefined && data.successfulQuests >= 3) {
-        // Assassin phase will be triggered, don't proceed to next quest
+      // After 3 good wins the server triggers the assassin phase, and after 3 fails evil wins
+      // Don't proceed to next quest in either case
+      if (data.successfulQuests >= 3 || data.failedQuests >= 3) {
         return;
+      }
+      
+      // incrementQuestToken has already moved currentQuestIndex to the next mission
+      if (currentQuestIndex <= 5) {
+        addSeparator();
       }
       
       // Rotate leader (server handles this, wait for user list update)
