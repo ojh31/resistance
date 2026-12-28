@@ -78,6 +78,7 @@ $(function() {
   var selectedTeam = [];
   var requiredTeamSize = 0;
   var currentQuestIndex = 1;
+  var firstTeamTimer = null; // Asks for the first team shortly after roles are assigned
   
   // Voting state
   var isVoting = false;
@@ -1264,6 +1265,21 @@ $(function() {
       return;
     }
     
+    // Every player needs a role in each role set that is in use
+    var missing = [];
+    roleSets.forEach(function(roleSet, index) {
+      var players = connectedUsers.filter(function(user) { return !roleSet[user]; }).join(', ');
+      if (players && validRoleSets.includes(roleSet)) {
+        missing.push(roleSets.length > 1 ? 'role set ' + (index + 1) + ' (' + players + ')' : players);
+      }
+    });
+    if (missing.length > 0) {
+      log('Every player needs a role. Still missing: ' + missing.join('; '), {
+        color: '#f44336'
+      });
+      return;
+    }
+    
     // Randomly select one role set uniformly
     var selectedRoleSetIndex = Math.floor(Math.random() * validRoleSets.length);
     var selectedRoleSet = validRoleSets[selectedRoleSetIndex];
@@ -1292,7 +1308,7 @@ $(function() {
     });
     
     // After roles are assigned, automatically request team selection for quest 1
-    setTimeout(function() {
+    firstTeamTimer = setTimeout(function() {
       socket.emit('start team selection', {
         questIndex: 1
       });
@@ -1906,6 +1922,7 @@ $(function() {
 
   // Handle role assignment error
   socket.on('role assignment error', (data) => {
+    clearTimeout(firstTeamTimer);
     if (data.message) {
       log(data.message, {
         prepend: false,
