@@ -49,8 +49,7 @@ window.autoplay = setInterval(() => {
 Give the user the link and tell them:
 
 - what to try, for each change
-- to enter a nickname, set the roles and click Assign Roles, which also starts a new game later
-- to give every player a role, because the game lets you leave some out and a player without one can't be picked for the Lady of the Lake or by the Assassin
+- to enter a nickname, give every player a role and click Assign Roles, which also starts a new game later
 - to use a window at least 1200px wide, because the player circle and quest boxes cover the role dropdowns in a narrower one
 - that refreshing the page during a game loses their role
 
