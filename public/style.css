@@ -952,6 +952,13 @@ ul {
   margin-left: 6px;
 }
 
+/* Why someone is not taking part: away or watching */
+.seatNote {
+  font-style: italic;
+  font-weight: 500;
+  margin-left: 6px;
+}
+
 /* On the proposed team: a gold edge */
 .playerCircleItem.onTeam .shieldEdge {
   stroke: var(--gold);
@@ -984,6 +991,16 @@ ul {
 .playerCircleItem.ineligible .shield {
   filter: grayscale(1);
   opacity: 0.45;
+}
+
+/* Disconnected: the seat is held, but nobody is in it */
+.playerCircleItem.disconnected .shield {
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+
+.playerCircleItem.disconnected .shieldEdge {
+  stroke-dasharray: 3 4;
 }
 
 /* Chosen: a filled name plate and a tick */

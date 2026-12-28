@@ -46,16 +46,21 @@ const startBot = name => {
   const socket = io(url, { forceNew: true });
   // Wait a moment before answering, so that a person can follow the game
   const reply = (event, data, delay) => setTimeout(() => socket.emit(event, data), delay + Math.random() * 1000);
+  let token; // Proves that this bot owns its seat when it reconnects during a game
   let users = [];
   let isEvil = false;
   let goodPlayers = [];
   let teamTimer;
 
   // Also runs when the server restarts, so the bots rejoin by themselves
-  socket.on('connect', () => socket.emit('add user', name));
-  socket.on('login', () => console.log(name + ' joined ' + url));
+  socket.on('connect', () => socket.emit('add user', name, token));
+  socket.on('login', data => {
+    token = data.token;
+    console.log(name + ' joined ' + url);
+  });
   socket.on('username taken', () => fail(name + ' is already in the game. Are other bots running on port ' + port + '?'));
-  socket.on('user list', data => { users = data.users; });
+  // People who joined during the game cannot be on a team
+  socket.on('user list', data => { users = data.users.filter(user => !(data.watching || []).includes(user)); });
   socket.on('role assigned', data => { isEvil = EVIL_ROLES.test(data.role); });
   socket.on('lancelot team', data => { isEvil = data.team === 'evil'; });
 

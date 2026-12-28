@@ -2,6 +2,7 @@
 var express = require('express');
 var app = express();
 var path = require('path');
+var crypto = require('crypto');
 var server = require('http').createServer(app);
 var io = require('socket.io')(server);
 var port = process.env.PORT || 3000;
@@ -15,19 +16,29 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Chatroom
 
-var numUsers = 0;
-var players = []; // Array to track connected players: {socketId, username}
+// Array to track players in leader order: {socketId, username, token}. socketId is null while a player in
+// a running game is disconnected. Players who joined during the game come last and wait for the next one.
+var players = [];
 var roleSets = [{}]; // Array to track role sets: [{username: [role, ...]}, ...]
 var roleAssignments = {}; // Object to track actual role assignments: {username: [role, ...]}
 
 // Voting state
+var teamRequested = false; // True while the leader has been asked for a team and has not proposed one
+var teamTimer = null; // Asks the leader for a team if no client does
 var currentVote = null; // {team: [...], leader: '...', votes: {username: 'y'|'n'}, questIndex: number}
-var currentQuestVote = null; // {questIndex: number, team: [...], votes: {username: 'y'|'n'}, flips: [username, ...]}
+var currentQuestVote = null; // {questIndex: number, team: [...], leader: '...', votes: {username: 'y'|'n'}, flips: [username, ...]}
 var currentQuestIndex = 1; // Track current quest index
 var currentVoteTrack = 1; // Track current vote track (1-5)
 var questResults = {}; // Track quest results: {questIndex: 'success'|'fail'}
 var assassinPhase = false; // Track if assassin phase is active
-var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: [...], description: '...', needsBoth: boolean, guessedTargets: []}
+var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: [...], description: '...', needsBoth: boolean, guessedTargets: [], request: {...} or null until it is sent}
+
+// Kept to show the game again to a player who reconnects
+var roleMessages = {}; // What each player was told about their role: {username: {role, reveal}}
+var voteHistory = {}; // Team votes of this game: {questIndex: [{voteTrack, team, leader, approveVoters, ...}]}
+var missionHistory = {}; // Quest results of this game: {questIndex: {team, successCount, failCount, questSucceeded}}
+var missedResult = null; // The last game's result and the tokens of players who missed it: {tokens: [...], data: {...}}
+var everyoneLeftAt = null; // When the last connected player left a running game
 
 var usedFlips = []; // Agitators who have flipped a vote this game
 
@@ -37,12 +48,15 @@ var lancelotCards = {}; // Cards drawn so far: {questIndex: 'switch'|'no change'
 
 // Lady of the Lake state
 var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
-var ladyInPlay = false; // Whether the current game uses it (fixed when roles are assigned)
 var ladyHolder = null; // Username of the current holder
 var ladyPastHolders = []; // Everyone who has held it this game, including the current holder
 var ladyChoicePending = false; // True while the holder has yet to pick a player
+var ladyResults = []; // What the Lady told each holder this game: {holder, target, loyalty}
 
 // Constants
+var TEAM_REQUEST_DELAY = 2000; // ms, longer than clients wait before they ask for the next team
+var SEAT_CHECK_TIMEOUT = 2000; // ms for a connection to show that it is still alive
+var ABANDONED_GAME_TIMEOUT = 30 * 60 * 1000; // ms after which a game that everyone has left is dropped
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
 var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute', 'Agitator', 'Evil Lancelot'];
 var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde', 'Good Lancelot'];
@@ -211,25 +225,68 @@ function assignRoles(selectedRoles, targetPlayers) {
   
   // Now emit role assignments with reveal information
   Object.keys(roleAssignments).forEach(function(username) {
-    const player = players.find(function(p) { return p.username === username; });
-    if (player) {
-      const playerSocket = io.sockets.connected[player.socketId];
-      if (playerSocket) {
-        const revealInfo = getRevealInfo(username);
-        // Replace "Servant" with "Norman" in role name if there's only one Servant
-        const displayRole = replaceServantWithNorman(getRoleText(username), roleAssignments);
-        playerSocket.emit('role assigned', {
-          role: displayRole,
-          reveal: revealInfo
-        });
-      }
-    }
+    roleMessages[username] = {
+      // Replace "Servant" with "Norman" in role name if there's only one Servant
+      role: replaceServantWithNorman(getRoleText(username), roleAssignments),
+      reveal: getRevealInfo(username)
+    };
+    emitToPlayer(username, 'role assigned', roleMessages[username]);
   });
 }
 
-// Function to get list of all connected usernames
+// Function to get the usernames of all players, including disconnected ones who keep their seat
 function getUserList() {
   return players.map(function(p) { return p.username; });
+}
+
+// Functions to get the players taking part in the current game, and the players who are connected now
+function getSeatedPlayers() {
+  return players.filter(function(player) { return roleAssignments[player.username]; });
+}
+
+function getConnectedPlayers() {
+  return players.filter(function(player) { return player.socketId !== null; });
+}
+
+// Function to send the user list to a socket, or to everyone with io
+function emitUserList(target) {
+  const connected = getConnectedPlayers();
+  const seated = isGameRunning() ? getSeatedPlayers() : players;
+  const getOthers = function(group) {
+    return players.filter(function(player) { return !group.includes(player); })
+      .map(function(player) { return player.username; });
+  };
+  target.emit('user list', {
+    users: getUserList(),
+    disconnected: getOthers(connected),
+    watching: getOthers(seated), // Joined during the game, so they wait for the next one
+    voteTrack: currentVoteTrack,
+    questIndex: currentQuestIndex
+  });
+}
+
+// Function to remove players for good, with their roles
+function removePlayers(leavers) {
+  if (leavers.length === 0) {
+    return;
+  }
+  players = players.filter(function(player) { return !leavers.includes(player); });
+  leavers.forEach(function(player) {
+    delete roleAssignments[player.username];
+    roleSets.forEach(function(roleSet) { delete roleSet[player.username]; });
+    io.emit('user left', {
+      username: player.username,
+      numUsers: getConnectedPlayers().length
+    });
+  });
+  emitUserList(io);
+  io.emit('role sets updated', {
+    roleSets: roleSets
+  });
+}
+
+function removeDisconnectedPlayers() {
+  removePlayers(players.filter(function(player) { return player.socketId === null; }));
 }
 
 // Function to count finished quests with the given result ('success' or 'fail')
@@ -245,6 +302,42 @@ function isGameOver() {
     (countQuests('success') >= 3 && !assassinPhase);
 }
 
+// Function to check whether a game is in progress. Its players keep their seats if they disconnect.
+function isGameRunning() {
+  return Object.keys(roleAssignments).length > 0 && !isGameOver();
+}
+
+// Function to clear the state of the previous game
+function resetGame() {
+  currentQuestIndex = 1;
+  currentVoteTrack = 1;
+  questResults = {};
+  teamRequested = false;
+  clearTimeout(teamTimer);
+  currentVote = null;
+  currentQuestVote = null;
+  usedFlips = [];
+  assassinPhase = false;
+  globalAssassinInfo = null;
+  roleMessages = {};
+  voteHistory = {};
+  missionHistory = {};
+  missedResult = null;
+}
+
+// Function to end the game and announce the result
+function endGame(result) {
+  resetLady();
+  io.emit('game over', result);
+  missedResult = {
+    tokens: players.filter(function(player) { return player.socketId === null; })
+      .map(function(player) { return player.token; }),
+    data: result
+  };
+  emitUserList(io); // Nobody is watching any more
+  removeDisconnectedPlayers();
+}
+
 // Function to get quest size based on quest index and number of players
 function getQuestSize(questIndex, numPlayers) {
   var questSize = {
@@ -258,30 +351,49 @@ function getQuestSize(questIndex, numPlayers) {
   return questSize[key] || 0;
 }
 
-// Function to ask the leader to propose a team for the current quest
-function requestTeamSelection() {
-  if (players.length === 0) {
-    return;
-  }
-  drawLancelotCard();
-  
-  // Calculate required team size (server is single source of truth)
-  var numPlayers = players.length;
+// Function to get the team size for the current quest (server is single source of truth)
+function getRequiredTeamSize() {
+  var numPlayers = getSeatedPlayers().length;
   if (numPlayers < 5) numPlayers = 5;
   if (numPlayers > 10) numPlayers = 10;
-  var requiredTeamSize = getQuestSize(currentQuestIndex, numPlayers);
-  
-  var leader = players[0];
-  var leaderSocket = io.sockets.connected[leader.socketId];
-  if (leaderSocket) {
-    leaderSocket.emit('request team selection', {
-      questIndex: currentQuestIndex,
-      requiredTeamSize: requiredTeamSize
-    });
-  }
+  return getQuestSize(currentQuestIndex, numPlayers);
+}
+
+// Function to ask the leader to propose a team for the current quest
+function requestTeamSelection() {
+  drawLancelotCard();
+  teamRequested = true;
+  emitToPlayer(players[0].username, 'request team selection', {
+    questIndex: currentQuestIndex,
+    requiredTeamSize: getRequiredTeamSize()
+  });
   
   // Emit waiting status for team selection
   emitWaitingStatus();
+}
+
+// Function to ask for a team if the game is ready for one
+function startTeamSelection() {
+  // Don't allow team selection during assassin phase or a Lady of the Lake choice
+  if (assassinPhase || ladyChoicePending) {
+    return;
+  }
+  // Clients request this on a timer, so it can arrive after the game has ended or voting has begun
+  if (!isGameRunning() || currentVote || currentQuestVote) {
+    return;
+  }
+  requestTeamSelection();
+}
+
+// Function to make sure that the next team is requested. Clients ask for it after a short pause,
+// but the ones that would ask may have disconnected.
+function scheduleTeamSelection() {
+  clearTimeout(teamTimer);
+  teamTimer = setTimeout(function() {
+    if (!teamRequested) {
+      startTeamSelection();
+    }
+  }, TEAM_REQUEST_DELAY);
 }
 
 // Function to send the public Lady of the Lake state to a socket, or to everyone with io
@@ -298,10 +410,10 @@ function announceLady(message) {
 }
 
 function resetLady() {
-  ladyInPlay = false;
   ladyHolder = null;
   ladyPastHolders = [];
   ladyChoicePending = false;
+  ladyResults = [];
   emitLadyState(io);
 }
 
@@ -323,7 +435,6 @@ function startLadyGame() {
   if (!ladyOption || players.length === 0) {
     return;
   }
-  ladyInPlay = true;
   // The leader is first and the array is in seat order, so the last player is on the leader's right
   giveLadyTo(players[players.length - 1].username);
   emitLadyState(io);
@@ -332,13 +443,9 @@ function startLadyGame() {
 
 function requestLadyChoice() {
   emitLadyState(io);
-  var holder = players.find(function(p) { return p.username === ladyHolder; });
-  var holderSocket = holder && io.sockets.connected[holder.socketId];
-  if (holderSocket) {
-    holderSocket.emit('request lady choice', {
-      eligiblePlayers: getLadyTargets()
-    });
-  }
+  emitToPlayer(ladyHolder, 'request lady choice', {
+    eligiblePlayers: getLadyTargets()
+  });
 }
 
 // Function to start the Lady choice if the quest that is about to begin has one
@@ -355,35 +462,14 @@ function startLadyChoice() {
   requestLadyChoice();
 }
 
-// Function to keep the Lady going when a player leaves (call after they are removed)
-function handleLadyDeparture(username) {
-  if (!ladyHolder) {
-    return;
-  }
-  
-  if (username === ladyHolder) {
-    var heirs = getLadyTargets();
-    if (heirs.length > 0) {
-      giveLadyTo(heirs[heirs.length - 1]);
-      announceLady(username + ' left, so the Lady of the Lake passes to ' + ladyHolder + '.');
-    } else {
-      ladyHolder = null;
-      announceLady(username + ' left and nobody can take the Lady of the Lake.');
-    }
-  }
-  
-  if (ladyChoicePending && ladyHolder && getLadyTargets().length > 0) {
-    // Ask again: the holder or the list of eligible players may have changed
-    requestLadyChoice();
-    emitWaitingStatus();
-  } else if (ladyChoicePending) {
-    ladyChoicePending = false;
-    emitLadyState(io);
-    announceLady('There is nobody left to use the Lady of the Lake on.');
-    requestTeamSelection();
-  } else {
-    emitLadyState(io);
-  }
+// Function to get the request for a vote on the proposed team
+function getVoteRequest() {
+  return {
+    team: currentVote.team,
+    leader: currentVote.leader,
+    voteTrack: currentVoteTrack,
+    questIndex: currentQuestIndex
+  };
 }
 
 // Function to ask a team member for their quest vote
@@ -403,6 +489,27 @@ function getFlipTargets(username) {
     return [];
   }
   return currentQuestVote.team.filter(function(member) { return member !== username; });
+}
+
+// Function to offer the flip to an Agitator who can use it
+function offerFlip(username) {
+  const targets = getFlipTargets(username);
+  if (targets.length > 0) {
+    emitToPlayer(username, 'request flip', { targets: targets });
+  }
+}
+
+// Function to tell an assassin who found only one of Tristan and Isolde to go on
+function requestSecondGuess() {
+  const guessedTargets = globalAssassinInfo.guessedTargets;
+  const remainingTargets = globalAssassinInfo.targets.filter(function(target) {
+    return !guessedTargets.includes(target);
+  });
+  emitToPlayer(globalAssassinInfo.player.username, 'assassin guess partial', {
+    message: 'Correct! You identified ' + guessedTargets.join(' and ') + '. You still need to identify: ' + remainingTargets.join(' and '),
+    guessedTargets: guessedTargets,
+    remainingTargets: remainingTargets
+  });
 }
 
 function emitToPlayer(username, event, data) {
@@ -441,6 +548,60 @@ function drawLancelotCard() {
   }
 }
 
+// Function to show a player the whole game as it stands, with no secrets but their own
+function emitGameState(username) {
+  const state = { voteTrack: currentVoteTrack, questResults: {}, voteHistory: {}, missionHistory: {} };
+  if (isGameRunning()) {
+    const proposal = currentVote || currentQuestVote;
+    state.questResults = questResults;
+    state.voteHistory = voteHistory;
+    state.missionHistory = missionHistory;
+    state.proposal = proposal && { leader: proposal.leader, team: proposal.team };
+    state.assassin = globalAssassinInfo && globalAssassinInfo.player.username;
+    state.isWatching = !roleAssignments[username];
+  }
+  if (isGameRunning() && roleAssignments[username]) {
+    // Repeat the original reveal: working it out again would show whether the Lancelots have switched
+    state.role = roleMessages[username].role;
+    state.reveal = roleMessages[username].reveal;
+    if (Object.values(lancelotCards).includes('switch') &&
+        LANCELOT_ROLES.some(function(role) { return hasRole(username, role); })) {
+      state.lancelotTeam = isEvilPlayer(username) ? 'evil' : 'good';
+    }
+    state.hasFlipped = usedFlips.includes(username);
+    state.ladyResults = ladyResults.filter(function(result) { return result.holder === username; });
+  }
+  emitToPlayer(username, 'game state', state);
+}
+
+// Function to repeat whatever the game is waiting for a player to answer
+function repeatPrompts(username) {
+  if (ladyChoicePending) {
+    if (username === ladyHolder) {
+      requestLadyChoice();
+    }
+  } else if (currentVote) {
+    if (!currentVote.votes[username]) {
+      emitToPlayer(username, 'request vote', getVoteRequest());
+    }
+  } else if (currentQuestVote) {
+    if (currentQuestVote.team.includes(username) && !currentQuestVote.votes[username]) {
+      requestQuestVote(username);
+    }
+    offerFlip(username);
+  } else if (globalAssassinInfo) {
+    // Without a request yet, the timer that sends it is still running
+    if (username === globalAssassinInfo.player.username && globalAssassinInfo.request) {
+      emitToPlayer(username, 'request assassin guess', globalAssassinInfo.request);
+      if (globalAssassinInfo.guessedTargets.length > 0) {
+        requestSecondGuess();
+      }
+    }
+  } else if (teamRequested && username === players[0].username) {
+    requestTeamSelection();
+  }
+}
+
 // Function to emit waiting status updates
 function emitWaitingStatus() {
   // Clear any existing waiting status first
@@ -473,7 +634,7 @@ function emitWaitingStatus() {
   // Check for votes
   if (currentVote) {
     var waitingOnVotes = [];
-    players.forEach(function(player) {
+    getSeatedPlayers().forEach(function(player) {
       if (!currentVote.votes[player.username]) {
         waitingOnVotes.push(player.username);
       }
@@ -516,6 +677,7 @@ function emitWaitingStatus() {
 
 io.on('connection', (socket) => {
   var addedUser = false;
+  var isCheckingSeat = false; // True while finding out whether the requested seat is in use
 
   // when the client emits 'new message', this listens and executes
   socket.on('new message', (data) => {
@@ -526,49 +688,29 @@ io.on('connection', (socket) => {
     });
   });
 
-  // when the client emits 'add user', this listens and executes
-  socket.on('add user', (username) => {
-    if (addedUser) return;
-
-    // Check if username is already taken
-    var usernameTaken = players.some(function(player) {
-      return player.username === username;
-    });
-
-    if (usernameTaken) {
-      // Username is already taken, emit error
-      socket.emit('username taken', {
-        message: 'Username "' + username + '" is already taken. Please choose another.'
-      });
-      return;
-    }
-
-    // we store the username in the socket session for this client
-    socket.username = username;
-    ++numUsers;
+  // Send a client that has joined or returned everything it needs to show
+  const showGame = (seat, isResumed) => {
     addedUser = true;
+    everyoneLeftAt = null;
     
-    // Add player to the players array
-    players.push({
-      socketId: socket.id,
-      username: username
-    });
+    // we store the username in the socket session for this client
+    socket.username = seat.username;
     
     socket.emit('login', {
-      numUsers: numUsers
+      numUsers: getConnectedPlayers().length,
+      token: seat.token,
+      resumed: isResumed
     });
     // echo globally (all clients) that a person has connected
-    socket.broadcast.emit('user joined', {
-      username: socket.username,
-      numUsers: numUsers
+    socket.broadcast.emit(isResumed ? 'user reconnected' : 'user joined', {
+      username: seat.username,
+      numUsers: getConnectedPlayers().length
     });
     
+    emitGameState(seat.username);
+    
     // Send updated user list to all clients
-    io.emit('user list', {
-      users: getUserList(),
-      voteTrack: currentVoteTrack,
-      questIndex: currentQuestIndex
-    });
+    emitUserList(io);
     
     // Also send current role sets
     io.emit('role sets updated', {
@@ -579,6 +721,84 @@ io.on('connection', (socket) => {
     if (!isGameOver()) {
       socket.emit('lancelot cards', { cards: lancelotCards });
     }
+    
+    if (isGameRunning()) {
+      if (isResumed) {
+        repeatPrompts(seat.username);
+      }
+      emitWaitingStatus();
+    }
+  };
+
+  const refuseUsername = (message) => {
+    socket.emit('username taken', {
+      message: message
+    });
+  };
+
+  // Seat a client: in a new seat, or in the one it had if it sends the token it got for that seat
+  const seatUser = (username, token) => {
+    const seat = players.find(function(player) { return player.username === username; });
+    
+    if (!seat) {
+      const newSeat = {
+        socketId: socket.id,
+        username: username,
+        token: crypto.randomBytes(16).toString('hex')
+      };
+      players.push(newSeat);
+      showGame(newSeat, false);
+      
+      // Tell a player who was disconnected when their game ended how it ended
+      if (missedResult && missedResult.tokens.includes(token)) {
+        missedResult.tokens = missedResult.tokens.filter(function(other) { return other !== token; });
+        socket.emit('game over', missedResult.data);
+      }
+      return;
+    }
+    
+    if (seat.token !== token) {
+      refuseUsername('Username "' + username + '" is already taken. Please choose another.' +
+        (seat.socketId === null ? ' If this is your seat, return with the browser you joined from.' : ''));
+      return;
+    }
+    
+    if (seat.socketId === null) {
+      seat.socketId = socket.id;
+      showGame(seat, true);
+      return;
+    }
+    
+    // The seat is in use, either by another tab or by a dropped connection that has not timed out yet
+    const oldSocket = io.sockets.connected[seat.socketId];
+    isCheckingSeat = true;
+    const checkTimer = setTimeout(function() {
+      isCheckingSeat = false;
+      if (socket.connected) {
+        oldSocket.disconnect(true);
+        seatUser(username, token);
+      }
+    }, SEAT_CHECK_TIMEOUT);
+    oldSocket.emit('seat check', function() {
+      clearTimeout(checkTimer);
+      isCheckingSeat = false;
+      refuseUsername('"' + username + '" is already playing in another tab. Please choose another name.');
+    });
+  };
+
+  // when the client emits 'add user', this listens and executes.
+  // The token is optional. It proves that the client is returning to a seat it had.
+  socket.on('add user', (username, token) => {
+    if (addedUser || isCheckingSeat) return;
+    
+    if (everyoneLeftAt !== null && Date.now() - everyoneLeftAt > ABANDONED_GAME_TIMEOUT) {
+      removeDisconnectedPlayers();
+      resetGame();
+      resetLady();
+      startLancelotGame([]);
+      everyoneLeftAt = null;
+    }
+    seatUser(username, token);
   });
 
   // when the client emits 'typing', we broadcast it to others
@@ -597,53 +817,31 @@ io.on('connection', (socket) => {
 
   // when the user disconnects.. perform this
   socket.on('disconnect', () => {
-    if (addedUser) {
-      --numUsers;
-      
-      // Remove player from players array
-      players = players.filter(p => p.socketId !== socket.id);
-
-      // echo globally that this client has left
-      socket.broadcast.emit('user left', {
-        username: socket.username,
-        numUsers: numUsers
-      });
-      
-      // Remove user from all role sets
-      roleSets.forEach(function(roleSet) {
-        if (roleSet[socket.username]) {
-          delete roleSet[socket.username];
-        }
-      });
-      
-      // Remove user's role assignment if they had one
-      if (roleAssignments[socket.username]) {
-        delete roleAssignments[socket.username];
-      }
-      
-      // Send updated user list to all clients
-      io.emit('user list', {
-        users: getUserList(),
-        voteTrack: currentVoteTrack,
-        questIndex: currentQuestIndex
-      });
-      
-      // Also send updated role sets
-      io.emit('role sets updated', {
-        roleSets: roleSets
-      });
-      
-      handleLadyDeparture(socket.username);
+    const player = players.find(function(p) { return p.socketId === socket.id; });
+    if (!player) return;
+    
+    player.socketId = null;
+    if (isGameRunning() && getConnectedPlayers().length === 0) {
+      everyoneLeftAt = Date.now();
     }
+    
+    if (!isGameRunning() || !roleAssignments[player.username]) {
+      removePlayers([player]);
+      return;
+    }
+    
+    // The game holds their seat, and waits when it needs them
+    io.emit('user disconnected', {
+      username: player.username,
+      numUsers: getConnectedPlayers().length
+    });
+    emitUserList(io);
+    emitWaitingStatus();
   });
 
   // Handle request for user list
   socket.on('get users', () => {
-    socket.emit('user list', {
-      users: getUserList(),
-      voteTrack: currentVoteTrack,
-      questIndex: currentQuestIndex
-    });
+    emitUserList(socket);
     // Also send current role sets
     socket.emit('role sets updated', {
       roleSets: roleSets
@@ -744,10 +942,12 @@ io.on('connection', (socket) => {
 
   // Handle role assignment request
   socket.on('assign roles', (data) => {
-    // Every connected player needs a role. Clients check this too, but someone may have just joined
+    // Every connected player needs a role. Clients check this too, but someone may have just joined.
+    // Disconnected players are left out of the new game.
+    const connectedPlayers = getConnectedPlayers();
     if (!data || !Array.isArray(data.selectedRoles) || !Array.isArray(data.players) ||
-        data.selectedRoles.length !== players.length ||
-        !players.every(function(player) { return data.players.includes(player.username); })) {
+        data.selectedRoles.length !== connectedPlayers.length ||
+        !connectedPlayers.every(function(player) { return data.players.includes(player.username); })) {
       socket.emit('role assignment error', {
         message: 'Every player needs a role before the game can start.'
       });
@@ -774,14 +974,8 @@ io.on('connection', (socket) => {
       }
       
       // Reset game state for new game
-      currentQuestIndex = 1;
-      currentVoteTrack = 1;
-      questResults = {};
-      currentVote = null;
-      currentQuestVote = null;
-      usedFlips = [];
-      assassinPhase = false;
-      globalAssassinInfo = null;
+      resetGame();
+      removeDisconnectedPlayers();
       
       // Clear any existing waiting status
       io.emit('waiting status', {
@@ -793,13 +987,10 @@ io.on('connection', (socket) => {
       io.emit('lancelot cards', { cards: lancelotCards });
       
       // Send updated state to all clients
-      io.emit('user list', {
-        users: getUserList(),
-        voteTrack: currentVoteTrack,
-        questIndex: currentQuestIndex
-      });
+      emitUserList(io);
       
       startLadyGame();
+      scheduleTeamSelection();
       
       // Emit waiting status for team selection (after a small delay to ensure roles are assigned)
       setTimeout(function() {
@@ -810,18 +1001,15 @@ io.on('connection', (socket) => {
 
   // Handle team selection confirmation
   socket.on('confirm team', (data) => {
-    // The Lady of the Lake is used before a team is proposed, and one proposal is handled at a time
-    if (ladyChoicePending || currentVote || currentQuestVote) {
+    // Only the leader proposes a team, once they have been asked. That is after the Lady of the Lake
+    // is used, and one proposal is handled at a time.
+    if (!teamRequested || socket.username !== players[0].username) {
       return;
     }
     
     if (data.team && Array.isArray(data.team)) {
       // Validate team size
-      var numPlayers = players.length;
-      if (numPlayers < 5) numPlayers = 5;
-      if (numPlayers > 10) numPlayers = 10;
-      
-      var requiredTeamSize = getQuestSize(currentQuestIndex, numPlayers);
+      var requiredTeamSize = getRequiredTeamSize();
       
       if (data.team.length !== requiredTeamSize) {
         // Team size is incorrect, notify the leader
@@ -834,7 +1022,17 @@ io.on('connection', (socket) => {
         return;
       }
       
+      // Someone who joined during the game has no role, so they cannot go on a quest
+      if (!data.team.every(function(member) { return roleAssignments[member]; })) {
+        socket.emit('team size error', {
+          message: 'Everyone on the team must be playing in this game.'
+        });
+        requestTeamSelection();
+        return;
+      }
+      
       // Initialize voting
+      teamRequested = false;
       currentVote = {
         team: data.team,
         leader: socket.username,
@@ -849,12 +1047,7 @@ io.on('connection', (socket) => {
       });
       
       // Request votes from all players
-      io.emit('request vote', {
-        team: data.team,
-        leader: socket.username,
-        voteTrack: currentVoteTrack,
-        questIndex: currentQuestIndex
-      });
+      io.emit('request vote', getVoteRequest());
       
       // Emit waiting status
       emitWaitingStatus();
@@ -863,7 +1056,8 @@ io.on('connection', (socket) => {
 
   // Handle vote submission
   socket.on('submit vote', (data) => {
-    if (currentVote && data.vote && (data.vote === 'y' || data.vote === 'n')) {
+    // Only the players in this game vote, not someone who has joined since
+    if (currentVote && addedUser && roleAssignments[socket.username] && (data.vote === 'y' || data.vote === 'n')) {
       // Record the vote
       currentVote.votes[socket.username] = data.vote;
       
@@ -872,7 +1066,7 @@ io.on('connection', (socket) => {
       
       // Check if all players have voted
       var allVoted = true;
-      players.forEach(function(player) {
+      getSeatedPlayers().forEach(function(player) {
         if (!currentVote.votes[player.username]) {
           allVoted = false;
         }
@@ -899,6 +1093,17 @@ io.on('connection', (socket) => {
         var majority = Math.floor(totalVotes / 2) + 1;
         var approved = approveCount >= majority;
         
+        voteHistory[currentQuestIndex] = (voteHistory[currentQuestIndex] || []).concat({
+          voteTrack: currentVoteTrack,
+          team: currentVote.team,
+          leader: currentVote.leader,
+          approveVoters: approveVoters,
+          rejectVoters: rejectVoters,
+          approved: approved,
+          approveCount: approveCount,
+          rejectCount: rejectCount
+        });
+        
         // Increment vote track if rejected
         if (!approved) {
           currentVoteTrack++;
@@ -918,8 +1123,7 @@ io.on('connection', (socket) => {
         
         // Check if vote track reached 5 - evil team wins
         if (currentVoteTrack > 5 && !approved) {
-          resetLady();
-          io.emit('game over', {
+          endGame({
             winner: 'evil',
             reason: 'Vote track reached 5. Spies win!'
           });
@@ -936,6 +1140,7 @@ io.on('connection', (socket) => {
           currentQuestVote = {
             questIndex: currentVote.questIndex,
             team: currentVote.team,
+            leader: currentVote.leader,
             votes: {},
             flips: []
           };
@@ -944,32 +1149,24 @@ io.on('connection', (socket) => {
           currentQuestVote.team.forEach(requestQuestVote);
           
           // Offer the flip to Agitators only, so that nobody else learns of it
-          getPlayersWithRole('Agitator').forEach(function(username) {
-            const targets = getFlipTargets(username);
-            if (targets.length > 0) {
-              emitToPlayer(username, 'request flip', { targets: targets });
-            }
-          });
+          getPlayersWithRole('Agitator').forEach(offerFlip);
           
           // Emit waiting status for quest votes
           emitWaitingStatus();
         }
         
-        // Rotate leader (both for approved and rejected)
-        if (players.length > 1) {
-          var firstPlayer = players.shift();
-          players.push(firstPlayer);
-          
-          // Send updated user list to all clients
-          io.emit('user list', {
-            users: getUserList(),
-            voteTrack: currentVoteTrack,
-            questIndex: currentQuestIndex
-          });
-        }
+        // Rotate leader (both for approved and rejected), keeping players who are not in this game last
+        var lastSeat = getSeatedPlayers().length - 1;
+        players.splice(lastSeat, 0, players.shift());
+        
+        // Send updated user list to all clients
+        emitUserList(io);
         
         // Clear current vote
         currentVote = null;
+        if (!approved) {
+          scheduleTeamSelection();
+        }
         
         // Clear waiting status
         emitWaitingStatus();
@@ -1028,6 +1225,13 @@ io.on('connection', (socket) => {
         
         var successfulQuests = countQuests('success');
         var failedQuests = countQuests('fail');
+        
+        missionHistory[currentQuestVote.questIndex] = {
+          team: currentQuestVote.team,
+          successCount: successCount,
+          failCount: failCount,
+          questSucceeded: questSucceeded
+        };
         
         // Reset vote track to 1 when quest completes
         currentVoteTrack = 1;
@@ -1097,8 +1301,10 @@ io.on('connection', (socket) => {
                 targets: assassinTargets,
                 description: targetDescription,
                 needsBoth: !hasMerlin && !hasMerlinPure && hasTristan && hasIsolde,
-                guessedTargets: [] // Track which targets have been correctly guessed
+                guessedTargets: [], // Track which targets have been correctly guessed
+                request: null
               };
+              globalAssassinInfo = currentAssassinInfo;
               
               // Notify all players that assassin phase has begun
               io.emit('assassin phase started', {
@@ -1106,56 +1312,53 @@ io.on('connection', (socket) => {
               });
               
               // Then request assassin to make their guess (with delay to ensure message order)
-              var assassinSocket = io.sockets.connected[assassinPlayer.socketId];
-              if (assassinSocket) {
-                // Get minions of Mordred (evil players except self and Oberon)
-                const minions = [];
-                Object.keys(roleAssignments).forEach(function(username) {
-                  if (username === assassinPlayer.username) return; // Don't include self
-                  if (isEvilPlayer(username) && !hasRole(username, 'Oberon')) {
-                    minions.push(username);
-                  }
-                });
+              // Get minions of Mordred (evil players except self and Oberon)
+              const minions = [];
+              Object.keys(roleAssignments).forEach(function(username) {
+                if (username === assassinPlayer.username) return; // Don't include self
+                if (isEvilPlayer(username) && !hasRole(username, 'Oberon')) {
+                  minions.push(username);
+                }
+              });
+              
+              // Get good team players (only these can be guessed)
+              const goodTeamPlayers = Object.keys(roleAssignments).filter(isGoodPlayer);
+              
+              setTimeout(function() {
+                // A new game may have started in the meantime
+                if (globalAssassinInfo !== currentAssassinInfo) {
+                  return;
+                }
+                currentAssassinInfo.request = {
+                  players: getUserList(),
+                  goodTeamPlayers: goodTeamPlayers,
+                  minionsOfMordred: minions.length > 0 ? minions : null,
+                  targets: assassinTargets,
+                  targetDescription: targetDescription,
+                  needsBoth: currentAssassinInfo.needsBoth
+                };
+                emitToPlayer(assassinPlayer.username, 'request assassin guess', currentAssassinInfo.request);
                 
-                // Get good team players (only these can be guessed)
-                const goodTeamPlayers = Object.keys(roleAssignments).filter(isGoodPlayer);
-                
-                setTimeout(function() {
-                  assassinSocket.emit('request assassin guess', {
-                    players: getUserList(),
-                    goodTeamPlayers: goodTeamPlayers,
-                    minionsOfMordred: minions.length > 0 ? minions : null,
-                    targets: assassinTargets,
-                    targetDescription: targetDescription,
-                    needsBoth: currentAssassinInfo.needsBoth
-                  });
-                  
-                  // Store assassin info globally for win condition checking
-                  globalAssassinInfo = currentAssassinInfo;
-                  
-                  // Emit waiting status for assassin guess
-                  emitWaitingStatus();
-                }, 500); // Small delay to ensure general message arrives first
-              }
+                // Emit waiting status for assassin guess
+                emitWaitingStatus();
+              }, 500); // Small delay to ensure general message arrives first
             } else {
               // No evil players in game (shouldn't happen, but handle it)
-              resetLady();
-              io.emit('game over', {
+              assassinPhase = false;
+              endGame({
                 winner: 'good',
                 reason: 'Good team won 3 quests'
               });
             }
           } else {
             // No Merlin/Merlin Pure/Tristan-Isolde, good team wins immediately
-            resetLady();
-            io.emit('game over', {
+            endGame({
               winner: 'good',
               reason: 'Good team won 3 quests'
             });
           }
         } else if (failedQuests >= 3) {
-          resetLady();
-          io.emit('game over', {
+          endGame({
             winner: 'evil',
             reason: '3 quests failed'
           });
@@ -1163,6 +1366,7 @@ io.on('connection', (socket) => {
           // Increment quest index for next quest
           currentQuestIndex++;
           startLadyChoice();
+          scheduleTeamSelection();
         }
         
         // Clear quest vote
@@ -1193,23 +1397,9 @@ io.on('connection', (socket) => {
 
   // Handle request to start team selection for a quest
   socket.on('start team selection', (data) => {
-    // Don't allow team selection during assassin phase or a Lady of the Lake choice
-    if (assassinPhase || ladyChoicePending) {
-      return;
-    }
-    // Clients request this on a timer, so it can arrive after the game has ended or voting has begun
-    if (isGameOver() || currentVote || currentQuestVote) {
-      return;
-    }
-    
-    if (data.questIndex && players.length > 0) {
-      // Update current quest index if provided. With the Lady in play the server's own
-      // index stands, so that a client cannot jump past a quest where she is used.
-      if (!ladyInPlay) {
-        currentQuestIndex = data.questIndex;
-      }
-      
-      requestTeamSelection();
+    // The server's own quest index stands, so that a client that is behind cannot change the quest
+    if (data.questIndex) {
+      startTeamSelection();
     }
   });
 
@@ -1229,9 +1419,11 @@ io.on('connection', (socket) => {
     }
     
     // Only the holder learns the loyalty
+    var loyalty = isEvilPlayer(target) ? 'evil' : 'good';
+    ladyResults.push({ holder: ladyHolder, target: target, loyalty: loyalty });
     socket.emit('lady result', {
       target: target,
-      loyalty: isEvilPlayer(target) ? 'evil' : 'good'
+      loyalty: loyalty
     });
     
     ladyChoicePending = false;
@@ -1292,8 +1484,7 @@ io.on('connection', (socket) => {
             });
             
             var reason = 'Assassin correctly identified both ' + assassinInfo.description + ': ' + assassinInfo.guessedTargets.join(' and ');
-            resetLady();
-            io.emit('game over', {
+            endGame({
               winner: 'evil',
               reason: reason,
               guessedPlayers: assassinInfo.guessedTargets,
@@ -1301,14 +1492,7 @@ io.on('connection', (socket) => {
             });
           } else {
             // One target guessed correctly, but need the other one too
-            var remainingTargets = globalAssassinInfo.targets.filter(function(target) {
-              return globalAssassinInfo.guessedTargets.indexOf(target) === -1;
-            });
-            socket.emit('assassin guess partial', {
-              message: 'Correct! You identified ' + guessedPlayer + '. You still need to identify: ' + remainingTargets.join(' and '),
-              guessedTargets: globalAssassinInfo.guessedTargets,
-              remainingTargets: remainingTargets
-            });
+            requestSecondGuess();
             // Emit waiting status to allow another guess
             emitWaitingStatus();
             return; // Don't end the game yet
@@ -1327,8 +1511,7 @@ io.on('connection', (socket) => {
           var actualTargets = assassinInfo.targets.map(function(target) {
             return target + ' (' + getRoleText(target) + ')';
           }).join(' and ');
-          resetLady();
-          io.emit('game over', {
+          endGame({
             winner: 'good',
             reason: 'Assassin incorrectly guessed ' + guessedPlayer + '. The targets were: ' + actualTargets,
             guessedPlayer: guessedPlayer,
@@ -1349,8 +1532,7 @@ io.on('connection', (socket) => {
           });
           
           var reason = 'Assassin correctly identified ' + assassinInfo.description + ': ' + guessedPlayer;
-          resetLady();
-          io.emit('game over', {
+          endGame({
             winner: 'evil',
             reason: reason,
             guessedPlayer: guessedPlayer,
@@ -1370,8 +1552,7 @@ io.on('connection', (socket) => {
           var actualTargets = assassinInfo.targets.map(function(target) {
             return target + ' (' + getRoleText(target) + ')';
           }).join(', ');
-          resetLady();
-          io.emit('game over', {
+          endGame({
             winner: 'good',
             reason: 'Assassin incorrectly guessed ' + guessedPlayer + '. The target was: ' + actualTargets,
             guessedPlayer: guessedPlayer,
