@@ -380,23 +380,17 @@ ul {
   position: absolute;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 1px 8px 1px 5px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   border: 2px solid #fff;
-  border-radius: 14px;
+  border-radius: 50%;
   background-color: #1565C0;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 21px;
   pointer-events: none;
   transform: translateX(-50%);
   z-index: 10;
-}
-
-.ladyIcon {
-  font-size: 18px;
-  line-height: 22px;
 }
 
 /* Role Assignment */
