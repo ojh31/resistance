@@ -557,6 +557,7 @@ function emitGameState(username) {
     state.voteHistory = voteHistory;
     state.missionHistory = missionHistory;
     state.proposal = proposal && { leader: proposal.leader, team: proposal.team };
+    state.assassin = globalAssassinInfo && globalAssassinInfo.player.username;
     state.isWatching = !roleAssignments[username];
   }
   if (isGameRunning() && roleAssignments[username]) {

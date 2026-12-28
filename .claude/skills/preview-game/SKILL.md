@@ -50,7 +50,6 @@ Give the user the link and tell them:
 
 - what to try, for each change
 - to enter a nickname, give every player a role and click Assign Roles, which also starts a new game later
-- to use a window at least 1200px wide, because the player circle and quest boxes cover the role dropdowns in a narrower one
 - that refreshing the page during a game returns them to their seat and role
 
 ## 5. Update or stop it
