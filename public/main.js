@@ -609,10 +609,10 @@ $(function() {
       // Mark the Lady of the Lake holder
       if (user === ladyHolder) {
         $playerItem.attr('title', 'Holds the Lady of the Lake');
-        var $lady = $('<div class="ladyMarker">⚜</div>')
+        var $lady = $('<div class="ladyMarker"><span class="ladyIcon">🧜‍♀️</span>Lady</div>')
           .css({
-            left: (x + 42) + 'px', // Top right corner of the player item
-            top: (y - 2) + 'px'
+            left: (x + 38) + 'px', // Top right corner of the player item
+            top: (y - 8) + 'px'
           });
         $circle.append($lady);
       }
