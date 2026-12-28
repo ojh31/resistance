@@ -5,7 +5,7 @@
 const io = require(require.resolve('socket.io-client', { paths: [process.cwd()] }));
 
 const NAMES = ['Alice', 'Bob', 'Carol', 'Dave', 'Erin', 'Frank', 'Grace', 'Heidi', 'Ivan'];
-const EVIL_ROLES = /Minion|Morgana|Mordred|Oberon|Brute|Assassin/;
+const EVIL_ROLES = /Minion|Morgana|Mordred|Oberon|Brute|Assassin|Agitator/;
 const APPROVE_CHANCE = 0.8;
 const EVIL_FAIL_CHANCE = 0.6;
 
@@ -70,6 +70,9 @@ const startBot = name => {
   });
   socket.on('request quest vote', () => {
     reply('submit quest vote', { vote: isEvil && Math.random() < EVIL_FAIL_CHANCE ? 'n' : 'y' }, 1500);
+  });
+  socket.on('request flip', data => {
+    if (Math.random() < EVIL_FAIL_CHANCE) reply('submit flip', { target: pick(data.targets) }, 500);
   });
   socket.on('request lady choice', data => {
     reply('submit lady choice', { target: pick(data.eligiblePlayers) }, 3000);

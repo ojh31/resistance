@@ -22,12 +22,14 @@ var roleAssignments = {}; // Object to track actual role assignments: {username:
 
 // Voting state
 var currentVote = null; // {team: [...], leader: '...', votes: {username: 'y'|'n'}, questIndex: number}
-var currentQuestVote = null; // {questIndex: number, team: [...], votes: {username: 'y'|'n'}}
+var currentQuestVote = null; // {questIndex: number, team: [...], votes: {username: 'y'|'n'}, flips: [username, ...]}
 var currentQuestIndex = 1; // Track current quest index
 var currentVoteTrack = 1; // Track current vote track (1-5)
 var questResults = {}; // Track quest results: {questIndex: 'success'|'fail'}
 var assassinPhase = false; // Track if assassin phase is active
 var globalAssassinInfo = null; // Store assassin info: {player: {...}, targets: [...], description: '...', needsBoth: boolean, guessedTargets: []}
+
+var usedFlips = []; // Agitators who have flipped a vote this game
 
 // Lady of the Lake state
 var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
@@ -38,7 +40,7 @@ var ladyChoicePending = false; // True while the holder has yet to pick a player
 
 // Constants
 var REVEAL_TEXT_NOTHING = 'You know nothing, good luck!';
-var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute'];
+var EVIL_ROLES = ['Minion', 'Morgana', 'Assassin', 'Mordred', 'Oberon', 'Brute', 'Agitator'];
 var GOOD_ROLES = ['Servant', 'Merlin', 'Percival', 'Merlin Pure', 'Tristan', 'Isolde'];
 var UNCHAINABLE_ROLES = ['Servant', 'Minion']; // These mean "no special ability"
 
@@ -368,6 +370,33 @@ function handleLadyDeparture(username) {
   }
 }
 
+// Function to ask a team member for their quest vote
+function requestQuestVote(username) {
+  emitToPlayer(username, 'request quest vote', {
+    questIndex: currentQuestVote.questIndex,
+    team: currentQuestVote.team,
+    canFail: !usedFlips.includes(username)
+  });
+}
+
+// Function to get the players whose quest vote an Agitator can flip now: other team members,
+// once per game, and never for the fail that would win the game
+function getFlipTargets(username) {
+  if (!currentQuestVote || !hasRole(username, 'Agitator') || usedFlips.includes(username) ||
+      countQuests('fail') >= 2) {
+    return [];
+  }
+  return currentQuestVote.team.filter(function(member) { return member !== username; });
+}
+
+function emitToPlayer(username, event, data) {
+  const player = players.find(function(p) { return p.username === username; });
+  const playerSocket = player && io.sockets.connected[player.socketId];
+  if (playerSocket) {
+    playerSocket.emit(event, data);
+  }
+}
+
 // Function to emit waiting status updates
 function emitWaitingStatus() {
   // Clear any existing waiting status first
@@ -691,6 +720,9 @@ io.on('connection', (socket) => {
       currentQuestIndex = 1;
       currentVoteTrack = 1;
       questResults = {};
+      currentVote = null;
+      currentQuestVote = null;
+      usedFlips = [];
       assassinPhase = false;
       globalAssassinInfo = null;
       
@@ -719,8 +751,8 @@ io.on('connection', (socket) => {
 
   // Handle team selection confirmation
   socket.on('confirm team', (data) => {
-    // The Lady of the Lake is used before a team is proposed
-    if (ladyChoicePending) {
+    // The Lady of the Lake is used before a team is proposed, and one proposal is handled at a time
+    if (ladyChoicePending || currentVote || currentQuestVote) {
       return;
     }
     
@@ -845,20 +877,18 @@ io.on('connection', (socket) => {
           currentQuestVote = {
             questIndex: currentVote.questIndex,
             team: currentVote.team,
-            votes: {}
+            votes: {},
+            flips: []
           };
           
           // Request quest votes from team members only
-          currentVote.team.forEach(function(teamMember) {
-            var teamPlayer = players.find(function(p) { return p.username === teamMember; });
-            if (teamPlayer) {
-              var teamPlayerSocket = io.sockets.connected[teamPlayer.socketId];
-              if (teamPlayerSocket) {
-                teamPlayerSocket.emit('request quest vote', {
-                  questIndex: currentVote.questIndex,
-                  team: currentVote.team
-                });
-              }
+          currentQuestVote.team.forEach(requestQuestVote);
+          
+          // Offer the flip to Agitators only, so that nobody else learns of it
+          getPlayersWithRole('Agitator').forEach(function(username) {
+            const targets = getFlipTargets(username);
+            if (targets.length > 0) {
+              emitToPlayer(username, 'request flip', { targets: targets });
             }
           });
           
@@ -896,6 +926,12 @@ io.on('connection', (socket) => {
         return;
       }
       
+      // An Agitator who has flipped a vote can no longer fail quests
+      if (data.vote === 'n' && usedFlips.includes(socket.username)) {
+        requestQuestVote(socket.username);
+        return;
+      }
+      
       // Record the vote
       currentQuestVote.votes[socket.username] = data.vote;
       
@@ -916,7 +952,9 @@ io.on('connection', (socket) => {
         var failCount = 0;
         
         Object.keys(currentQuestVote.votes).forEach(function(username) {
-          if (currentQuestVote.votes[username] === 'y') {
+          // Two Agitators flipping the same vote cancel out
+          const flipCount = currentQuestVote.flips.filter(function(target) { return target === username; }).length;
+          if ((currentQuestVote.votes[username] === 'y') === (flipCount % 2 === 0)) {
             successCount++;
           } else {
             failCount++;
@@ -1077,14 +1115,31 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Handle an Agitator flipping a team member's quest vote
+  socket.on('submit flip', (data) => {
+    const target = data && data.target;
+    if (!getFlipTargets(socket.username).includes(target)) {
+      return;
+    }
+    
+    currentQuestVote.flips.push(target);
+    usedFlips.push(socket.username);
+    socket.emit('flip accepted', { target: target });
+    
+    // They can no longer fail, so ask again if their own vote is still to come
+    if (currentQuestVote.team.includes(socket.username) && !currentQuestVote.votes[socket.username]) {
+      requestQuestVote(socket.username);
+    }
+  });
+
   // Handle request to start team selection for a quest
   socket.on('start team selection', (data) => {
     // Don't allow team selection during assassin phase or a Lady of the Lake choice
     if (assassinPhase || ladyChoicePending) {
       return;
     }
-    // Clients request this on a timer, so it can arrive after the game has ended
-    if (isGameOver()) {
+    // Clients request this on a timer, so it can arrive after the game has ended or voting has begun
+    if (isGameOver() || currentVote || currentQuestVote) {
       return;
     }
     
