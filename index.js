@@ -819,16 +819,17 @@ io.on('connection', (socket) => {
     const player = players.find(function(p) { return p.socketId === socket.id; });
     if (!player) return;
     
+    player.socketId = null;
+    if (isGameRunning() && getConnectedPlayers().length === 0) {
+      everyoneLeftAt = Date.now();
+    }
+    
     if (!isGameRunning() || !roleAssignments[player.username]) {
       removePlayers([player]);
       return;
     }
     
     // The game holds their seat, and waits when it needs them
-    player.socketId = null;
-    if (getConnectedPlayers().length === 0) {
-      everyoneLeftAt = Date.now();
-    }
     io.emit('user disconnected', {
       username: player.username,
       numUsers: getConnectedPlayers().length
