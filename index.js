@@ -33,7 +33,7 @@ var usedFlips = []; // Agitators who have flipped a vote this game
 
 // Lancelot state
 var lancelotDeck = []; // Cards still to be drawn, empty if the Lancelots are not in the game
-var lancelotCards = []; // Cards drawn so far, one per quest: 'switch' or 'no change'
+var lancelotCards = {}; // Cards drawn so far: {questIndex: 'switch'|'no change'}
 
 // Lady of the Lake state
 var ladyOption = false; // The checkbox: whether the next game uses the Lady of the Lake
@@ -88,7 +88,7 @@ function hasRole(username, role) {
 // The team a role is on now: the Lancelots swap teams with every switch card
 function isEvilRole(role) {
   const isSwitched = LANCELOT_ROLES.includes(role) &&
-    lancelotCards.filter(function(card) { return card === 'switch'; }).length % 2 === 1;
+    Object.values(lancelotCards).filter(function(card) { return card === 'switch'; }).length % 2 === 1;
   return EVIL_ROLES.includes(role) !== isSwitched;
 }
 
@@ -416,21 +416,21 @@ function emitToPlayer(username, event, data) {
 // Function to set up the Lancelot cards for a new game
 function startLancelotGame(selectedRoles) {
   const inPlay = selectedRoles.flat().includes('Good Lancelot');
-  lancelotDeck = inPlay ? shuffleArray(['no change', 'no change', 'no change', 'no change', 'switch', 'switch']) : [];
-  lancelotCards = [];
+  lancelotDeck = inPlay ? shuffleArray(['no change', 'no change', 'no change', 'switch', 'switch']) : [];
+  lancelotCards = {};
 }
 
-// Function to draw the Lancelot card for a quest, before its first team is proposed.
+// Function to draw the Lancelot card for quests 3 to 5, before the first team is proposed.
 // Everyone sees the card, but only the Lancelots learn which team they are on.
 function drawLancelotCard() {
   const questNumber = countQuests('success') + countQuests('fail') + 1;
-  if (lancelotDeck.length === 0 || lancelotCards.length >= questNumber) {
+  if (lancelotDeck.length === 0 || questNumber < 3 || questNumber > 5 || lancelotCards[questNumber]) {
     return;
   }
   
   const card = lancelotDeck.pop();
-  lancelotCards.push(card);
-  io.emit('lancelot cards', { cards: lancelotCards, isNew: true });
+  lancelotCards[questNumber] = card;
+  io.emit('lancelot cards', { cards: lancelotCards, quest: questNumber });
   
   if (card === 'switch') {
     LANCELOT_ROLES.forEach(function(role) {

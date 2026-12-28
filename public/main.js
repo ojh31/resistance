@@ -51,7 +51,7 @@ $(function() {
     'Brute': 'Evil team. Cannot fail quests 4 and 5.',
     'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.',
     'Agitator': 'Evil team. Once per game, while a quest is being voted on, can secretly flip another team member\'s vote. Cannot fail quests after that, and cannot flip once two quests have failed.',
-    'Good Lancelot': 'Starts on the good team. Before each quest a card is drawn from 4 No Change and 2 Switch. On Switch, the two Lancelots secretly swap teams. Needs Evil Lancelot in the game.',
+    'Good Lancelot': 'Starts on the good team. Before quests 3, 4 and 5 a card is drawn from 3 No Change and 2 Switch. On Switch, the two Lancelots secretly swap teams. Needs Evil Lancelot in the game.',
     'Evil Lancelot': 'Starts on the evil team. Evil players know him, but he does not know them. Swaps teams with Good Lancelot when a Switch card is drawn. Needs Good Lancelot in the game.'
   };
   var $playerRoles = $('#playerRoles');
@@ -95,8 +95,8 @@ $(function() {
   var pendingQuestVote = null; // Stores the quest vote ('y' or 'n') waiting for confirmation
   var canFailQuest = true; // False for an Agitator who has flipped a vote
   
-  // Lancelot cards drawn so far, one per quest: 'switch' or 'no change'
-  var lancelotCards = [];
+  // Lancelot cards drawn so far: {questIndex: 'switch'|'no change'}
+  var lancelotCards = {};
   
   // Agitator state
   var flipTargets = []; // Players whose quest vote this player can flip now
@@ -831,7 +831,7 @@ $(function() {
       }
       
       // Show the Lancelot card drawn for this quest
-      var lancelotCard = lancelotCards[i - 1];
+      var lancelotCard = lancelotCards[i];
       if (lancelotCard) {
         $('<div class="lancelotCard"></div>')
           .toggleClass('switch', lancelotCard === 'switch')
@@ -2174,10 +2174,10 @@ $(function() {
 
   // Handle the public Lancelot cards
   socket.on('lancelot cards', (data) => {
-    lancelotCards = data.cards || [];
-    if (data.isNew) {
-      var isSwitch = lancelotCards[lancelotCards.length - 1] === 'switch';
-      log('Lancelot card for quest ' + lancelotCards.length + ': ' +
+    lancelotCards = data.cards || {};
+    if (data.quest) {
+      var isSwitch = lancelotCards[data.quest] === 'switch';
+      log('Lancelot card for quest ' + data.quest + ': ' +
         (isSwitch ? 'Switch. The two Lancelots have secretly swapped teams.' : 'No Change.'), {
         color: '#FFA500'
       });
@@ -2523,7 +2523,7 @@ $(function() {
     isAssassinPhase = false;
     pendingAssassinGuess = null;
     goodTeamPlayers = [];
-    lancelotCards = [];
+    lancelotCards = {};
     ladyHolder = null;
     isLadyPhase = false;
     pendingLadyTarget = null;
