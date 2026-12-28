@@ -1217,6 +1217,15 @@ $(function() {
     addMessageElement($el, options);
   }
 
+  // Whether votes have been logged since the last separator
+  var hasUnseparatedVotes = false;
+
+  // Draw a full-width line in the message list
+  const addSeparator = () => {
+    addMessageElement($('<li class="logSeparator"></li>'));
+    hasUnseparatedVotes = false;
+  }
+
   // Update waiting status message
   const updateWaitingStatus = (data) => {
     // Remove any existing waiting status messages
@@ -1727,6 +1736,12 @@ $(function() {
       initializeQuestTokens();
     }
     
+    // Separate this game from the previous one. Re-assigning roles before any
+    // vote, or right after a mission's separator, does not add another line.
+    if (hasUnseparatedVotes) {
+      addSeparator();
+    }
+    
     var $message = $('<li class="log role-assignment-message">Role: ' + cleanInput(data.role) + '</li>');
     addMessageElement($message, {
       prepend: false
@@ -1851,6 +1866,7 @@ $(function() {
       if (data.questIndex !== undefined) {
         currentQuestIndex = data.questIndex;
       }
+      hasUnseparatedVotes = true;
       log('Mission ' + currentQuestIndex + ' Vote ' + currentVoteTrack, {
         prepend: false
       });
@@ -2025,6 +2041,11 @@ $(function() {
       // Don't proceed to next quest in either case
       if (data.successfulQuests >= 3 || data.failedQuests >= 3) {
         return;
+      }
+      
+      // incrementQuestToken has already moved currentQuestIndex to the next mission
+      if (currentQuestIndex <= 5) {
+        addSeparator();
       }
       
       // Rotate leader (server handles this, wait for user list update)
