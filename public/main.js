@@ -30,8 +30,10 @@ $(function() {
   var availableRoles = [
     'Servant', 'Minion','Merlin', 'Percival', 'Morgana',
     'Mordred', 'Oberon', 'Merlin Pure', 'Tristan', 'Isolde',
-    'Brute',
+    'Brute', 'Assassin',
   ];
+  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin'];
+  var unchainableRoles = ['Servant', 'Minion']; // These mean "no special ability"
   
   // Role descriptions for tooltips
   var roleDescriptions = {
@@ -45,7 +47,8 @@ $(function() {
     'Merlin Pure': 'Good team. Sees the exact role of every player.',
     'Tristan': 'Good team. Knows who Isolde is.',
     'Isolde': 'Good team. Knows who Tristan is.',
-    'Brute': 'Evil team. Cannot fail quests 4 and 5.'
+    'Brute': 'Evil team. Cannot fail quests 4 and 5.',
+    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.'
   };
   var $playerRoles = $('#playerRoles');
   var $assignButton = $('#assignButton');
@@ -55,16 +58,16 @@ $(function() {
   var $roleAssignmentContent = $('.roleAssignmentContent');
   var roleAssignmentCollapsed = false;
 
-  // Role sets state - array of role set objects, each is {username: role}
+  // Role sets state - array of role set objects, each is {username: [role, ...]}
   var roleSets = [{}]; // Start with one empty role set
   
-  // Suggested role sets for 5 players (array of role arrays)
+  // Suggested role sets for 5 players (one entry per player, an array if roles are chained)
   var suggestedRoleSets = [
-    ['Merlin', 'Percival', 'Servant', 'Morgana', 'Minion'],
-    ['Merlin', 'Tristan', 'Isolde', 'Minion', 'Minion'],
-    ['Servant', 'Tristan', 'Isolde', 'Oberon', 'Minion'],
-    ['Merlin Pure', 'Percival', 'Servant', 'Morgana', 'Minion'],
-    ['Merlin', 'Servant', 'Servant', 'Morgana', 'Oberon']
+    ['Merlin', 'Percival', 'Servant', 'Morgana', 'Assassin'],
+    ['Merlin', 'Tristan', 'Isolde', 'Minion', 'Assassin'],
+    ['Servant', 'Tristan', 'Isolde', 'Oberon', 'Assassin'],
+    ['Merlin Pure', 'Percival', 'Servant', 'Morgana', 'Assassin'],
+    ['Merlin', 'Servant', 'Servant', ['Morgana', 'Assassin'], 'Oberon']
   ];
   var suggestedRoleSetIndex = 0; // Track which suggested set to use next
   var prefillSuggested = false; // Track checkbox state
@@ -891,8 +894,24 @@ $(function() {
     });
   };
 
+  // Check if two roles can be held by the same player (keep in sync with index.js)
+  const canChainRoles = (roleA, roleB) => {
+    if (roleA === roleB) return false;
+    if (unchainableRoles.includes(roleA) || unchainableRoles.includes(roleB)) return false;
+    if (evilRoles.includes(roleA) !== evilRoles.includes(roleB)) return false;
+    // Tristan and Isolde each exist to know the other
+    return !(['Tristan', 'Isolde'].includes(roleA) && ['Tristan', 'Isolde'].includes(roleB));
+  };
+
+  // Get the roles that can be held together with all of the given roles
+  const getChainableRoles = (roles) => {
+    return availableRoles.filter(function(role) {
+      return roles.every(function(other) { return canChainRoles(role, other); });
+    });
+  };
+
   // Track open dropdowns to prevent interruption during collaboration
-  var openDropdowns = {}; // {username_roleSetIndex: true}
+  var openDropdowns = {}; // {username_roleSetIndex_position: true}
   
   // Update the role assignment UI
   const updateRoleAssignmentUI = () => {
@@ -904,7 +923,8 @@ $(function() {
       var $select = $(this);
       var username = $select.attr('data-username');
       var roleSetIndex = parseInt($select.attr('data-role-set-index'));
-      var key = username + '_' + roleSetIndex;
+      var position = parseInt($select.attr('data-position'));
+      var key = username + '_' + roleSetIndex + '_' + position;
       
       // Check if this dropdown is currently open (focused or has mouse over)
       var isFocused = document.activeElement === this[0];
@@ -947,110 +967,138 @@ $(function() {
       // Create a dropdown for each connected player in this role set
       connectedUsers.forEach(function(user) {
         var $playerItem = $('<div class="playerRoleItem"></div>');
-        var $roleSelect = $('<select></select>')
-          .attr('data-username', user)
-          .attr('data-role-set-index', roleSetIndex);
         
-        // Add empty option
-        $('<option></option>').attr('value', '').text('No role').appendTo($roleSelect);
+        // One dropdown per role in the slot, plus an empty one if another role can be added
+        var roles = roleSet[user] || [];
+        var dropdownRoles = getChainableRoles(roles).length > 0 ? roles.concat('') : roles;
         
-        // Add all available roles
-        availableRoles.forEach(function(role) {
-          var $option = $('<option></option>')
-            .attr('value', role)
-            .text(role)
-            .attr('title', roleDescriptions[role] || '');
-          // Mark as selected if this role is already selected for this user in this role set
-          if (roleSet[user] === role) {
-            $option.attr('selected', 'selected');
-          }
-          $option.appendTo($roleSelect);
-        });
+        dropdownRoles.forEach(function(currentRole, position) {
+          var isAddControl = position > 0 && currentRole === '';
+          var otherRoles = roles.filter(function(role, index) { return index !== position; });
+          var $roleSelect = $('<select></select>')
+            .attr('data-username', user)
+            .attr('data-role-set-index', roleSetIndex)
+            .attr('data-position', position);
         
-        // Set initial title based on selected role
-        var initialRole = roleSet[user] || '';
-        if (initialRole && roleDescriptions[initialRole]) {
-          $roleSelect.attr('title', roleDescriptions[initialRole]);
-        }
+          // Add empty option
+          $('<option></option>').attr('value', '').text(isAddControl ? '+' : 'No role').appendTo($roleSelect);
         
-        // Track dropdown open/close state
-        var dropdownKey = user + '_' + roleSetIndex;
-        
-        // Handle dropdown focus - mark as open
-        $roleSelect.on('focus', function() {
-          openDropdowns[dropdownKey] = true;
-        });
-        
-        // Handle dropdown blur - mark as closed after a short delay
-        // This delay allows for clicks on options to register
-        $roleSelect.on('blur', function() {
-          setTimeout(function() {
-            // Only mark as closed if it's not focused again
-            if (document.activeElement !== $roleSelect[0]) {
-              openDropdowns[dropdownKey] = false;
+          // Add the available roles that fit with the other roles in this slot
+          getChainableRoles(otherRoles).forEach(function(role) {
+            var $option = $('<option></option>')
+              .attr('value', role)
+              .text(role)
+              .attr('title', roleDescriptions[role] || '');
+            // Mark as selected if this role is already selected for this user in this role set
+            if (currentRole === role) {
+              $option.attr('selected', 'selected');
             }
-          }, 200);
-        });
-        
-        // Handle dropdown change - sync with server
-        $roleSelect.on('change', function() {
-          var selectedRole = $(this).val();
-          var username = $(this).attr('data-username');
-          var index = parseInt($(this).attr('data-role-set-index'));
-          
-          // Update title attribute with role description
-          if (selectedRole && roleDescriptions[selectedRole]) {
-            $(this).attr('title', roleDescriptions[selectedRole]);
-          } else {
-            $(this).attr('title', '');
-          }
-          
-          // Emit change to server
-          socket.emit('role selection changed', {
-            roleSetIndex: index,
-            username: username,
-            role: selectedRole || ''
+            $option.appendTo($roleSelect);
           });
-        });
         
-        $playerItem.append($roleSelect);
-        $roleSetRow.append($playerItem);
+          // Set initial title based on selected role
+          if (isAddControl) {
+            $roleSelect.addClass('addChainedRole').attr('title', 'Chain another role to this one');
+          } else if (currentRole && roleDescriptions[currentRole]) {
+            $roleSelect.attr('title', roleDescriptions[currentRole]);
+          }
         
-        // Restore state if this dropdown was previously open
-        var savedState = savedDropdownStates[dropdownKey];
-        if (savedState) {
-          var serverValue = roleSet[user] || '';
-          
-          // If the dropdown was open, preserve its value unless server changed it
-          if (savedState.isFocused) {
-            // If server value matches what user was selecting, keep it
-            // Otherwise, use server value (another user changed it)
-            if (savedState.value === serverValue) {
-              $roleSelect.val(savedState.value);
-            } else {
-              // Server value changed - update it but try to preserve focus
-              $roleSelect.val(serverValue);
-            }
-            // Restore focus after a brief delay to ensure DOM is ready
+          // Track dropdown open/close state
+          var dropdownKey = user + '_' + roleSetIndex + '_' + position;
+        
+          // Handle dropdown focus - mark as open
+          $roleSelect.on('focus', function() {
+            openDropdowns[dropdownKey] = true;
+          });
+        
+          // Handle dropdown blur - mark as closed after a short delay
+          // This delay allows for clicks on options to register
+          $roleSelect.on('blur', function() {
             setTimeout(function() {
-              $roleSelect.focus();
-            }, 0);
-          } else if (openDropdowns[dropdownKey]) {
-            // Dropdown was marked as open but not focused - preserve value
-            if (savedState.value === serverValue) {
-              $roleSelect.val(savedState.value);
+              // Only mark as closed if it's not focused again
+              if (document.activeElement !== $roleSelect[0]) {
+                openDropdowns[dropdownKey] = false;
+              }
+            }, 200);
+          });
+        
+          // Handle dropdown change - sync with server
+          $roleSelect.on('change', function() {
+            var selectedRole = $(this).val();
+            var username = $(this).attr('data-username');
+            var index = parseInt($(this).attr('data-role-set-index'));
+          
+            // Update title attribute with role description
+            if (selectedRole && roleDescriptions[selectedRole]) {
+              $(this).attr('title', roleDescriptions[selectedRole]);
             } else {
+              $(this).attr('title', '');
+            }
+          
+            // Emit change to server
+            socket.emit('role selection changed', {
+              roleSetIndex: index,
+              username: username,
+              position: position,
+              role: selectedRole || ''
+            });
+          });
+        
+          var $slotRole = $('<div class="slotRole"></div>').append($roleSelect).appendTo($playerItem);
+        
+          // Add a button to remove a chained role
+          if (position > 0 && !isAddControl) {
+            $('<button class="removeChainedRole">×</button>')
+              .attr('title', 'Remove ' + currentRole)
+              .on('click', function() {
+                socket.emit('role selection changed', {
+                  roleSetIndex: roleSetIndex,
+                  username: user,
+                  position: position,
+                  role: ''
+                });
+              })
+              .appendTo($slotRole);
+          }
+        
+          // Restore state if this dropdown was previously open
+          var savedState = savedDropdownStates[dropdownKey];
+          if (savedState) {
+            var serverValue = currentRole;
+          
+            // If the dropdown was open, preserve its value unless server changed it
+            if (savedState.isFocused) {
+              // If server value matches what user was selecting, keep it
+              // Otherwise, use server value (another user changed it)
+              if (savedState.value === serverValue) {
+                $roleSelect.val(savedState.value);
+              } else {
+                // Server value changed - update it but try to preserve focus
+                $roleSelect.val(serverValue);
+              }
+              // Restore focus after a brief delay to ensure DOM is ready
+              setTimeout(function() {
+                $roleSelect.focus();
+              }, 0);
+            } else if (openDropdowns[dropdownKey]) {
+              // Dropdown was marked as open but not focused - preserve value
+              if (savedState.value === serverValue) {
+                $roleSelect.val(savedState.value);
+              } else {
+                $roleSelect.val(serverValue);
+              }
+            } else {
+              // Dropdown wasn't open - use server value
               $roleSelect.val(serverValue);
             }
           } else {
-            // Dropdown wasn't open - use server value
+            // No saved state - use server value
+            var serverValue = currentRole;
             $roleSelect.val(serverValue);
           }
-        } else {
-          // No saved state - use server value
-          var serverValue = roleSet[user] || '';
-          $roleSelect.val(serverValue);
-        }
+        });
+        
+        $roleSetRow.append($playerItem);
       });
       
       $playerRoles.append($roleSetRow);
@@ -1794,7 +1842,7 @@ $(function() {
     
     // Remove tracking for users who are no longer connected
     Object.keys(openDropdowns).forEach(function(key) {
-      var username = key.split('_')[0];
+      var username = key.split('_').slice(0, -2).join('_'); // Usernames may contain underscores
       if (!currentUserSet[username]) {
         delete openDropdowns[key];
       }
