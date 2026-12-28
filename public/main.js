@@ -30,9 +30,9 @@ $(function() {
   var availableRoles = [
     'Servant', 'Minion','Merlin', 'Percival', 'Morgana',
     'Mordred', 'Oberon', 'Merlin Pure', 'Tristan', 'Isolde',
-    'Brute', 'Assassin',
+    'Brute', 'Assassin', 'Agitator',
   ];
-  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin'];
+  var evilRoles = ['Minion', 'Morgana', 'Mordred', 'Oberon', 'Brute', 'Assassin', 'Agitator'];
   var unchainableRoles = ['Servant', 'Minion']; // These mean "no special ability"
   
   // Role descriptions for tooltips
@@ -48,7 +48,8 @@ $(function() {
     'Tristan': 'Good team. Knows who Isolde is.',
     'Isolde': 'Good team. Knows who Tristan is.',
     'Brute': 'Evil team. Cannot fail quests 4 and 5.',
-    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.'
+    'Assassin': 'Evil team. If good wins 3 quests, can steal the win by guessing Merlin (or Tristan and Isolde). If nobody has this role, a random evil player guesses.',
+    'Agitator': 'Evil team. Once per game, while a quest is being voted on, can secretly flip another team member\'s vote. Cannot fail quests after that, and cannot flip once two quests have failed.'
   };
   var $playerRoles = $('#playerRoles');
   var $assignButton = $('#assignButton');
@@ -89,6 +90,11 @@ $(function() {
   // Quest voting state
   var isQuestVoting = false;
   var pendingQuestVote = null; // Stores the quest vote ('y' or 'n') waiting for confirmation
+  var canFailQuest = true; // False for an Agitator who has flipped a vote
+  
+  // Agitator state
+  var flipTargets = []; // Players whose quest vote this player can flip now
+  var pendingFlipTarget = null; // Stores the chosen player waiting for confirmation
   
   // Quest results tracking: {questIndex: 'success'|'fail'}
   var questResults = {};
@@ -184,9 +190,50 @@ $(function() {
     });
   };
 
+  const showActionMessage = (message) => {
+    $actionButtons.stop(true, true).empty()
+      .append($('<div class="actionButtonMessage"></div>').text(message))
+      .fadeIn(200);
+  };
+
+  // Stop offering the Agitator's flip
+  const endFlip = () => {
+    flipTargets = [];
+    pendingFlipTarget = null;
+  };
+
   const updateActionButtons = () => {
     // Show buttons based on current game state
     // (hideActionButtons will be called if no buttons should be shown)
+    
+    // Agitator flip confirmation
+    if (pendingFlipTarget !== null) {
+      showActionButtons([
+        {
+          text: 'Flip vote',
+          color: '#f44336',
+          handler: function() {
+            socket.emit('submit flip', {
+              target: pendingFlipTarget
+            });
+            endFlip();
+            updatePlayerCircle();
+            hideActionButtons();
+            updateActionButtons();
+          }
+        },
+        {
+          text: 'Cancel',
+          color: '#666',
+          handler: function() {
+            pendingFlipTarget = null;
+            updatePlayerCircle();
+            updateActionButtons(); // Show the quest vote or message again
+          }
+        }
+      ]);
+      return;
+    }
     
     // Quest vote confirmation
     if (isQuestVoting && pendingQuestVote !== null) {
@@ -205,6 +252,7 @@ $(function() {
             pendingQuestVote = null;
             isQuestVoting = false;
             hideActionButtons();
+            updateActionButtons(); // An Agitator can still flip a vote
           }
         },
         {
@@ -249,7 +297,13 @@ $(function() {
             updateActionButtons(); // Refresh buttons to show confirm/cancel
           }
         }
-      ]);
+      ].slice(0, canFailQuest ? 2 : 1));
+      return;
+    }
+    
+    // Agitator - can choose a player to flip
+    if (flipTargets.length > 0) {
+      showActionMessage('Click on a team member to flip their vote, or wait');
       return;
     }
     
@@ -599,6 +653,20 @@ $(function() {
               prepend: false,
               color: '#1E88E5'
             });
+            updatePlayerCircle();
+            updateActionButtons();
+          });
+        }
+      }
+      
+      // Let an Agitator choose a team member
+      if (flipTargets.indexOf(user) !== -1) {
+        if (pendingFlipTarget === user) {
+          $playerItem.addClass('selected');
+        } else {
+          $playerItem.addClass('clickable').css('cursor', 'pointer');
+          $playerItem.on('click', function() {
+            pendingFlipTarget = user;
             updatePlayerCircle();
             updateActionButtons();
           });
@@ -1887,6 +1955,11 @@ $(function() {
     $('.messages .role-assignment-message').remove();
     // The last proposal belongs to the previous game
     clearProposalHighlight();
+    // Prompts from an unfinished game no longer apply
+    isVoting = false;
+    isQuestVoting = false;
+    endFlip();
+    hideActionButtons();
     
     // Clear quest results when roles are assigned (new game starting)
     // Only clear once per role assignment round
@@ -2058,13 +2131,32 @@ $(function() {
         if (data.team.indexOf(username) !== -1) {
           isQuestVoting = true;
           pendingQuestVote = null; // Reset any pending quest vote
-          log('You were selected for quest ' + data.questIndex + '. Succeed or Fail?', {
+          canFailQuest = data.canFail !== false;
+          log('You were selected for quest ' + data.questIndex + '. ' +
+            (canFailQuest ? 'Succeed or Fail?' : 'You have flipped a vote, so you can only Succeed.'), {
             prepend: false
           });
           // Show action buttons
           updateActionButtons();
         }
     }
+  });
+
+  // Handle the offer to flip a quest vote, sent only to an Agitator
+  socket.on('request flip', (data) => {
+    flipTargets = data.targets || [];
+    pendingFlipTarget = null;
+    log('You are the Agitator. Until everyone has voted, you can click on a team member in the circle above to secretly flip their vote. You can do this once per game, and you cannot fail quests afterwards.', {
+      color: '#f44336'
+    });
+    updatePlayerCircle();
+    updateActionButtons();
+  });
+
+  socket.on('flip accepted', (data) => {
+    log('You flipped the vote of ' + data.target + '. You can no longer fail quests.', {
+      color: '#f44336'
+    });
   });
 
   // Handle vote result
@@ -2160,6 +2252,7 @@ $(function() {
       // Reset quest voting state
       isQuestVoting = false;
       pendingQuestVote = null;
+      endFlip();
       hideActionButtons();
       
       // Update vote track from server (should be reset to 1)
@@ -2374,6 +2467,7 @@ $(function() {
     pendingVote = null;
     isQuestVoting = false;
     pendingQuestVote = null;
+    endFlip();
     isSelectingTeam = false;
     selectedTeam = [];
     isAssassinPhase = false;
