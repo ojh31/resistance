@@ -23,4 +23,5 @@ the chatroom.
 - Roles on the same team can be chained with the "+" next to a dropdown, so that one player holds several roles, e.g. Morgana & Brute.
 - Private role-dependent information is revealed to each player.
 - The Agitator, an evil role, can secretly flip another player's quest vote once per game.
+- Good and Evil Lancelot may secretly swap teams before a mission, when a Switch card is drawn.
 - Optionally, the Lady of the Lake lets its holder learn whether another player is good or evil before missions 3, 4 and 5, and then passes to that player.
