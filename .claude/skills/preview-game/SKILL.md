@@ -32,7 +32,7 @@ Use `--count` for a bigger game: 4 bots (the default) and one person make five p
 
 ## 3. Check it before handing it over
 
-Join in the built-in browser in your own tab, play until the change shows up, and check the console for errors. Then close the tab to free the seat. To play without clicking by hand, run this in the page after joining. It approves, succeeds and picks at random until the game ends:
+Join in the built-in browser in your own tab, play until the change shows up, and check the console for errors. Then close the tab. That frees the seat only if no game is running, so if one is, assign roles again from another tab to drop it, or restart the server. To play without clicking by hand, run this in the page after joining. It approves, succeeds and picks at random until the game ends:
 
 ```js
 window.autoplay = setInterval(() => {
@@ -51,7 +51,7 @@ Give the user the link and tell them:
 - what to try, for each change
 - to enter a nickname, give every player a role and click Assign Roles, which also starts a new game later
 - to use a window at least 1200px wide, because the player circle and quest boxes cover the role dropdowns in a narrower one
-- that refreshing the page during a game loses their role
+- that refreshing the page during a game returns them to their seat and role
 
 ## 5. Update or stop it
 

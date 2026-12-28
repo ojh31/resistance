@@ -26,7 +26,10 @@ $(function() {
   var socket = io();
   
   // Role assignment variables
-  var connectedUsers = []; // Array to track all connected users
+  var connectedUsers = []; // Array to track all players, in leader order
+  var disconnectedUsers = []; // Players of a running game whose seat is held while they are away
+  var watchingUsers = []; // Players who joined during a game and wait for the next one
+  var isInGame = false; // Whether this player has a role in a running game
   var availableRoles = [
     'Servant', 'Minion','Merlin', 'Percival', 'Morgana',
     'Mordred', 'Oberon', 'Merlin Pure', 'Tristan', 'Isolde',
@@ -143,6 +146,50 @@ $(function() {
     } catch (e) {
       // If localStorage fails, silently continue
     }
+  };
+
+  // The seat of this tab is kept in sessionStorage, so that a refresh returns to it and a new tab does not.
+  // localStorage also keeps the token of each username, for a player who closed the tab and enters the name again.
+  const saveSeat = (seat) => {
+    try {
+      sessionStorage.setItem('seat', JSON.stringify(seat));
+      localStorage.setItem('seatToken:' + seat.username, seat.token);
+    } catch (e) {
+      // Without storage a refresh loses the seat, but the game works
+    }
+  };
+  
+  const loadSeat = () => {
+    try {
+      return JSON.parse(sessionStorage.getItem('seat')) || {};
+    } catch (e) {
+      return {};
+    }
+  };
+  
+  const forgetSeat = () => {
+    try {
+      sessionStorage.removeItem('seat');
+    } catch (e) {
+      // Nothing was stored
+    }
+  };
+  
+  // Join the game, or return to the seat that this browser had under the same username
+  const joinGame = () => {
+    var seat = loadSeat();
+    var token = seat.username === username ? seat.token : null;
+    try {
+      token = token || localStorage.getItem('seatToken:' + username);
+    } catch (e) {
+      // Join without a token
+    }
+    socket.emit('add user', username, token);
+  };
+
+  // Players who would be in a new game
+  const getPresentUsers = () => {
+    return connectedUsers.filter(function(user) { return disconnectedUsers.indexOf(user) === -1; });
   };
 
   // Action buttons management
@@ -500,7 +547,7 @@ $(function() {
       } else {
         // Show message that team is incomplete
         var $message = $('<div class="actionButtonMessage">Select ' + (requiredTeamSize - selectedTeam.length) + ' more player(s)</div>');
-        $actionButtons.empty().append($message);
+        $actionButtons.stop(true, true).empty().append($message);
         $actionButtons.fadeIn(200);
       }
       return;
@@ -545,7 +592,8 @@ $(function() {
           backgroundColor: getUsernameColor(user),
           color: '#fff'
         })
-        .data('username', user);
+        .data('username', user)
+        .toggleClass('disconnected', disconnectedUsers.indexOf(user) !== -1);
       
       // Add right-click handler for renaming
       $playerItem.on('contextmenu', function(e) {
@@ -555,7 +603,7 @@ $(function() {
       });
       
       // Make clickable if user is leader and team selection is active
-      if (isSelectingTeam && username === connectedUsers[0]) {
+      if (isSelectingTeam && username === connectedUsers[0] && watchingUsers.indexOf(user) === -1) {
         $playerItem.addClass('clickable');
         $playerItem.css('cursor', 'pointer');
         
@@ -707,7 +755,7 @@ $(function() {
       // Leader rotates after each vote, so vote 5 leader is at index (5 - currentVoteTrack) % numPlayers
       if (currentVoteTrack < 5) {
         var votesUntilVote5 = 5 - currentVoteTrack;
-        var vote5LeaderIndex = votesUntilVote5 % connectedUsers.length;
+        var vote5LeaderIndex = votesUntilVote5 % (connectedUsers.length - watchingUsers.length);
         if (index === vote5LeaderIndex) {
           var $hammer = $('<div class="leaderHammer">⚒</div>')
             .css({
@@ -800,7 +848,7 @@ $(function() {
   const initializeQuestTokens = () => {
     $questTokensContainer.empty();
     
-    var numPlayers = connectedUsers.length;
+    var numPlayers = connectedUsers.length - watchingUsers.length;
     if (numPlayers < 5) {
       numPlayers = 5; // Default to minimum
     } else if (numPlayers > 10) {
@@ -1126,7 +1174,7 @@ $(function() {
       }
       
       // Create a dropdown for each connected player in this role set
-      connectedUsers.forEach(function(user) {
+      getPresentUsers().forEach(function(user) {
         var $playerItem = $('<div class="playerRoleItem"></div>');
         
         // One dropdown per role in the slot, plus an empty one if another role can be added
@@ -1274,13 +1322,14 @@ $(function() {
       var shouldPrefill = prefillSuggested && suggestedRoleSetIndex < suggestedRoleSets.length;
       var prefillData = null;
       
-      if (shouldPrefill && connectedUsers.length >= 5) {
+      var presentUsers = getPresentUsers();
+      if (shouldPrefill && presentUsers.length >= 5) {
         // Get the next suggested role set
         var suggestedRoles = suggestedRoleSets[suggestedRoleSetIndex];
         // Map roles to first 5 connected users
         prefillData = {};
-        for (var i = 0; i < 5 && i < connectedUsers.length; i++) {
-          prefillData[connectedUsers[i]] = suggestedRoles[i];
+        for (var i = 0; i < 5 && i < presentUsers.length; i++) {
+          prefillData[presentUsers[i]] = suggestedRoles[i];
         }
         suggestedRoleSetIndex++; // Move to next suggested set
       }
@@ -1295,7 +1344,7 @@ $(function() {
     var $prefillCheckbox = $('<input type="checkbox" id="prefillSuggestedCheckbox">');
     
     // Check if there are remaining suggested role sets and at least 5 players
-    var hasRemainingSuggestions = suggestedRoleSetIndex < suggestedRoleSets.length && connectedUsers.length >= 5;
+    var hasRemainingSuggestions = suggestedRoleSetIndex < suggestedRoleSets.length && getPresentUsers().length >= 5;
     
     // If no remaining suggestions, disable and uncheck
     if (!hasRemainingSuggestions) {
@@ -1335,9 +1384,11 @@ $(function() {
 
   // Handle assign button click
   $assignButton.on('click', () => {
+    var presentUsers = getPresentUsers();
+    
     // Filter out empty role sets
     var validRoleSets = roleSets.filter(function(roleSet) {
-      return Object.keys(roleSet).some(function(user) {
+      return presentUsers.some(function(user) {
         return roleSet[user] && roleSet[user] !== '';
       });
     });
@@ -1352,7 +1403,7 @@ $(function() {
     // Every player needs a role in each role set that is in use
     var missing = [];
     roleSets.forEach(function(roleSet, index) {
-      var players = connectedUsers.filter(function(user) { return !roleSet[user]; }).join(', ');
+      var players = presentUsers.filter(function(user) { return !roleSet[user]; }).join(', ');
       if (players && validRoleSets.includes(roleSet)) {
         missing.push(roleSets.length > 1 ? 'role set ' + (index + 1) + ' (' + players + ')' : players);
       }
@@ -1366,7 +1417,7 @@ $(function() {
     
     // The Lancelots swap teams with each other, so a role set needs one of each or neither
     var hasUnpairedLancelot = validRoleSets.some(function(roleSet) {
-      var roles = connectedUsers.map(function(user) { return roleSet[user]; }).flat();
+      var roles = presentUsers.map(function(user) { return roleSet[user]; }).flat();
       var goodCount = roles.filter(function(role) { return role === 'Good Lancelot'; }).length;
       var evilCount = roles.filter(function(role) { return role === 'Evil Lancelot'; }).length;
       return goodCount !== evilCount || goodCount > 1;
@@ -1385,7 +1436,7 @@ $(function() {
     // Collect all selected roles from the randomly selected role set (duplicates allowed)
     var selectedRoles = [];
     
-    connectedUsers.forEach(function(user) {
+    presentUsers.forEach(function(user) {
       if (selectedRoleSet[user] && selectedRoleSet[user] !== '') {
         selectedRoles.push(selectedRoleSet[user]);
       }
@@ -1402,7 +1453,7 @@ $(function() {
     // Send selected roles to server for random distribution
     socket.emit('assign roles', {
       selectedRoles: selectedRoles,
-      players: connectedUsers
+      players: presentUsers
     });
     
     // After roles are assigned, automatically request team selection for quest 1
@@ -1431,7 +1482,7 @@ $(function() {
     // If the username is valid
     if (username) {
       // Tell the server your username (don't fade out yet - wait for confirmation)
-      socket.emit('add user', username);
+      joinGame();
     }
   }
 
@@ -1491,7 +1542,7 @@ $(function() {
     if (data.waitingOn && data.waitingOn.length > 0) {
       // Apply personal renames to waiting players
       var renamedWaiting = data.waitingOn.map(function(player) {
-        return applyPersonalRename(player);
+        return applyPersonalRename(player) + (disconnectedUsers.indexOf(player) === -1 ? '' : ' (disconnected)');
       });
       var message = 'Waiting on ' + renamedWaiting.join(', ');
       
@@ -1895,6 +1946,7 @@ $(function() {
   // Whenever the server emits 'login', log the login message
   socket.on('login', (data) => {
     connected = true;
+    saveSeat({ username: username, token: data.token });
     // Hide any error messages
     $('.usernameError').fadeOut();
     // Now that login is confirmed, show the chat page
@@ -1903,11 +1955,16 @@ $(function() {
     $loginPage.off('click');
     
     // Display the welcome message
-    var message = "Welcome, " + username;
+    var message = (data.resumed ? "Welcome back, " : "Welcome, ") + username;
     log(message, {
       prepend: false
     });
     addParticipantsMessage(data);
+    if (isInGame && !data.resumed) {
+      log('The game you were in has ended.', {
+        color: '#FFA500'
+      });
+    }
     // Initialize quest tokens
     initializeQuestTokens();
     // Request current user list from server
@@ -1925,8 +1982,11 @@ $(function() {
     $errorMessage.text(data.message || 'Username is already taken. Please choose another.').fadeIn();
     
     // Clear the username input and refocus
+    $chatPage.hide(); // Shown if the username was taken while this player was disconnected
+    $loginPage.stop(true, true).show();
     $usernameInput.val('').focus();
     username = null; // Reset username so user can try again
+    forgetSeat();
   });
 
   // Whenever the server emits 'new message', update the chat body
@@ -1951,6 +2011,15 @@ $(function() {
     socket.emit('get users');
   });
 
+  // A player of a running game keeps their seat while they are away
+  socket.on('user disconnected', (data) => {
+    log(data.username + ' disconnected. Their seat is held until they return.');
+  });
+
+  socket.on('user reconnected', (data) => {
+    log(data.username + ' reconnected');
+  });
+
   // Whenever the server emits 'typing', show the typing message
   socket.on('typing', (data) => {
     addChatTyping(data);
@@ -1961,15 +2030,30 @@ $(function() {
     removeChatTyping(data);
   });
 
-  socket.on('disconnect', () => {
+  // Runs on page load and whenever a dropped connection recovers
+  socket.on('connect', () => {
+    username = username || loadSeat().username;
+    if (username) {
+      // Drop answers given while disconnected. The server asks again for any that it still needs.
+      socket.sendBuffer = [];
+      joinGame();
+    }
+  });
+
+  // The server asks whether this tab is still using its seat before giving it to another one
+  socket.on('seat check', (reply) => {
+    reply();
+  });
+
+  socket.on('disconnect', (reason) => {
     log('you have been disconnected');
+    if (reason === 'io server disconnect') {
+      log('Your seat was opened somewhere else. Refresh the page to return to it.');
+    }
   });
 
   socket.on('reconnect', () => {
     log('you have been reconnected');
-    if (username) {
-      socket.emit('add user', username);
-    }
   });
 
   socket.on('reconnect_error', () => {
@@ -1979,15 +2063,67 @@ $(function() {
   // Track if we've cleared quest results for this role assignment round
   var questResultsClearedForNewGame = false;
   
+  const resetGameState = () => {
+    // Reset all game states
+    isVoting = false;
+    pendingVote = null;
+    isQuestVoting = false;
+    pendingQuestVote = null;
+    endFlip();
+    isSelectingTeam = false;
+    selectedTeam = [];
+    isAssassinPhase = false;
+    pendingAssassinGuess = null;
+    goodTeamPlayers = [];
+    lancelotCards = {};
+    ladyHolder = null;
+    isLadyPhase = false;
+    pendingLadyTarget = null;
+    ladyEligiblePlayers = [];
+    hideActionButtons();
+    
+    // Clear quest results and reset flag
+    questResults = {};
+    voteHistory = {};
+    questMissionHistory = {};
+    questResultsClearedForNewGame = false;
+    voteTrackAtRequest = 1; // Reset vote track at request
+    
+    // Re-initialize quest tokens to clear visual styling
+    initializeQuestTokens();
+    $('.teamPreview').remove();
+  };
+  
+  // Show the player their role, in place of any earlier role messages
+  const showRole = (data) => {
+    $('.messages .role-assignment-message').remove();
+    
+    var $message = $('<li class="log role-assignment-message">Role: ' + cleanInput(data.role) + '</li>');
+    addMessageElement($message, {
+      prepend: false
+    });
+    
+    // Add reveal information if available
+    if (data.reveal !== undefined) {
+      var $revealMessage = $('<li class="log role-assignment-message">Reveal: ' + cleanInput(data.reveal) + '</li>');
+      addMessageElement($revealMessage, {
+        prepend: false
+      });
+    }
+  };
+
   // Whenever the server emits 'role assigned', show the role to the player
   socket.on('role assigned', (data) => {
-    // Remove previous role assignment messages for this player
-    $('.messages .role-assignment-message').remove();
+    isInGame = true;
     // The last proposal belongs to the previous game
     clearProposalHighlight();
     // Prompts from an unfinished game no longer apply
     isVoting = false;
     isQuestVoting = false;
+    isSelectingTeam = false;
+    selectedTeam = [];
+    $('.teamPreview').remove();
+    isAssassinPhase = false;
     endFlip();
     hideActionButtons();
     
@@ -2009,16 +2145,46 @@ $(function() {
       addSeparator();
     }
     
-    var $message = $('<li class="log role-assignment-message">Role: ' + cleanInput(data.role) + '</li>');
-    addMessageElement($message, {
-      prepend: false
-    });
+    showRole(data);
+  });
+
+  // Whenever this player joins or returns, the server sends the whole game as it stands.
+  // Requests for anything they still have to answer follow separately.
+  socket.on('game state', (data) => {
+    resetGameState();
+    isInGame = data.role !== undefined;
+    questResults = data.questResults;
+    voteHistory = data.voteHistory;
+    questMissionHistory = data.missionHistory;
+    voteTrackAtRequest = data.voteTrack;
     
-    // Add reveal information if available
-    if (data.reveal !== undefined) {
-      var $revealMessage = $('<li class="log role-assignment-message">Reveal: ' + cleanInput(data.reveal) + '</li>');
-      addMessageElement($revealMessage, {
-        prepend: false
+    if (data.isWatching) {
+      log('A game is in progress. You can play when roles are next assigned.', {
+        color: '#FFA500'
+      });
+    }
+    if (isInGame) {
+      showRole(data);
+      
+      // What this player has learned or done since roles were assigned
+      var notes = data.ladyResults.map(function(result) {
+        return 'The Lady of the Lake told you: ' + result.target + ' is ' + result.loyalty.toUpperCase() + '.';
+      });
+      if (data.lancelotTeam) {
+        notes.push('You are now on the ' + data.lancelotTeam + ' team.');
+      }
+      if (data.hasFlipped) {
+        notes.push('You have flipped a vote. You can no longer fail quests.');
+      }
+      notes.forEach(function(note) {
+        log(note, { className: 'role-assignment-message' });
+      });
+    }
+    if (data.proposal) {
+      clearProposalHighlight();
+      log(data.proposal.leader + ' selected team: ', {
+        boldText: data.proposal.team.join(', '),
+        className: 'current-proposal'
       });
     }
   });
@@ -2038,6 +2204,8 @@ $(function() {
   socket.on('user list', (data) => {
     var previousUsers = connectedUsers.slice(); // Copy previous user list
     connectedUsers = data.users || [];
+    disconnectedUsers = data.disconnected || [];
+    watchingUsers = data.watching || [];
     
     // Clear open dropdown tracking for users who disconnected
     // This prevents stale state from affecting the UI
@@ -2128,7 +2296,7 @@ $(function() {
   // Handle vote request
   socket.on('request vote', (data) => {
     if (data.team && data.leader) {
-      isVoting = true;
+      isVoting = watchingUsers.indexOf(username) === -1;
       pendingVote = null; // Reset any pending vote
       // Update vote track and quest index from server
       if (data.voteTrack !== undefined) {
@@ -2512,33 +2680,8 @@ $(function() {
 
   // Handle game over
   socket.on('game over', (data) => {
-    // Reset all game states
-    isVoting = false;
-    pendingVote = null;
-    isQuestVoting = false;
-    pendingQuestVote = null;
-    endFlip();
-    isSelectingTeam = false;
-    selectedTeam = [];
-    isAssassinPhase = false;
-    pendingAssassinGuess = null;
-    goodTeamPlayers = [];
-    lancelotCards = {};
-    ladyHolder = null;
-    isLadyPhase = false;
-    pendingLadyTarget = null;
-    ladyEligiblePlayers = [];
-    hideActionButtons();
-    
-    // Clear quest results and reset flag
-    questResults = {};
-    voteHistory = {};
-    questMissionHistory = {};
-    questResultsClearedForNewGame = false;
-    voteTrackAtRequest = 1; // Reset vote track at request
-    
-    // Re-initialize quest tokens to clear visual styling
-    initializeQuestTokens();
+    isInGame = false;
+    resetGameState();
     
     // Clear waiting status
     $('.waiting-status-message').remove();

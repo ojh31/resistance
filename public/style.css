@@ -375,6 +375,11 @@ ul {
   box-shadow: 0 0 10px rgba(255, 215, 0, 0.5);
 }
 
+.playerCircleItem.disconnected {
+  border-style: dashed;
+  filter: grayscale(1) brightness(0.7);
+}
+
 .leaderCrown {
   position: absolute;
   font-size: 24px;
