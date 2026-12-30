@@ -1781,3 +1781,20 @@ ul {
     transform: none;
   }
 }
+
+/* The deployed git revision, tucked into the bottom-left corner (issue #33). */
+.commitSha {
+  bottom: 8px;
+  color: var(--mist-soft);
+  font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  left: 10px;
+  opacity: .55;
+  pointer-events: none;
+  position: fixed;
+  user-select: none;
+  z-index: 20;
+}
+
+.commitSha:empty {
+  display: none;
+}

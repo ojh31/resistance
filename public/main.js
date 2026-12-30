@@ -1,4 +1,11 @@
 $(function() {
+  // Show which revision the server is running (issue #33).
+  $.getJSON('/version').done(function (data) {
+    if (data && data.sha) {
+      $('#commitSha').text(data.sha).attr('title', 'git commit ' + data.sha);
+    }
+  });
+
   var FADE_TIME = 150; // ms
   var TYPING_TIMER_LENGTH = 400; // ms
   // Shield colours. White text is readable on all of them.
